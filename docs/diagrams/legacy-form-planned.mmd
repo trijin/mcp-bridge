@@ -1,0 +1,29 @@
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "DejaVu Sans, sans-serif"
+    actorBkg: "#fff0d6"
+    actorBorder: "#d3ac6b"
+    noteBkgColor: "#fff7e7"
+    noteBorderColor: "#d3ac6b"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+---
+sequenceDiagram
+    participant C as Клиент<br/>Streamable HTTP
+    participant B as MCP Bridge
+    participant U as Upstream<br/>HTTP+SSE
+    Note over C,U: Версии MCP · клиент 2026-07-28 и upstream 2025-11-25
+    C->>B: POST · tools/call, ID 1<br/>Клиент объявляет поддержку форм
+    Note over B: Проверка права
+    B->>U: Открытие SSE и POST · tools/call
+    U-->>B: SSE · elicitation/create<br/>ID «form-1»
+    B-->>C: input_required · ID 1<br/>Форма и requestState Bridge
+    Note over B,U: Исходный вызов ждёт форму<br/>SSE-соединение остаётся открытым
+    C->>B: Новый POST · tools/call, ID 2<br/>Те же аргументы, requestState<br/>и inputResponses
+    Note over B: Повторная проверка права
+    B->>U: POST в ту же сессию · один ответ<br/>на ID «form-1»
+    U-->>B: SSE · результат исходного tools/call
+    B-->>C: Ответ на новый POST · результат, ID 2

@@ -1,0 +1,233 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+)
+
+const (
+	oauthRefreshKind = "oauth-refresh"
+	oauthRefreshTTL  = 30 * 24 * time.Hour
+)
+
+type IncomingOAuthTokens struct {
+	IncomingOAuthToken
+	RefreshToken string
+}
+
+type IncomingOAuthRefresh struct {
+	ClientID, Resource, RefreshToken string
+}
+
+type incomingRefreshFamily struct {
+	ClientID, RedirectURI, Resource, LinkID string
+	Generation                              uint64
+	ExpiresAt                               int64
+	CIMDGeneration                          string `json:",omitempty"`
+	CIMDIssuer                              string `json:",omitempty"`
+}
+
+type incomingRefreshClaims struct {
+	Owner, GrantID string
+	Generation     uint64
+}
+
+// RedeemCodeWithRefresh atomically exchanges a code for an access token and a
+// rotating refresh token for the same authorization.
+func (o *IncomingOAuth) RedeemCodeWithRefresh(ctx context.Context, q IncomingOAuthExchange) (IncomingOAuthTokens, error) {
+	return o.redeemCode(ctx, q, true)
+}
+
+func incomingRefreshID(kind, grantID string) string {
+	return digest(kind + ":" + grantID)
+}
+
+func (o *IncomingOAuth) sealIncomingRefresh(kind string, claims incomingRefreshClaims) (string, error) {
+	plain, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	sealed := o.core.aead.Seal(nil, nil, plain, o.incomingRefreshContext(kind))
+	return base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
+func (o *IncomingOAuth) openIncomingRefresh(token string) (incomingRefreshClaims, string, error) {
+	var claims incomingRefreshClaims
+	if len(token) > 512 || strings.ContainsAny(token, "\r\n") {
+		return claims, "", ErrDenied
+	}
+	sealed, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	if err != nil {
+		return claims, "", ErrDenied
+	}
+	kind := oauthRefreshKind
+	plain, err := o.core.aead.Open(nil, nil, sealed, o.incomingRefreshContext(kind))
+	if err != nil {
+		kind = oauthCIMDRefreshKind
+		plain, err = o.core.aead.Open(nil, nil, sealed, o.incomingRefreshContext(kind))
+	}
+	if err != nil || json.Unmarshal(plain, &claims) != nil ||
+		claims.Owner == "" || !oauthNonceValid(claims.GrantID) || claims.Generation == 0 {
+		return incomingRefreshClaims{}, "", ErrDenied
+	}
+	return claims, kind, nil
+}
+
+func (o *IncomingOAuth) incomingRefreshContext(kind string) []byte {
+	// Record AAD contains two NUL separators. This one has exactly one.
+	return []byte(kind + "\x00" + o.origin)
+}
+
+func (o *IncomingOAuth) startIncomingRefresh(ctx context.Context, tx *sql.Tx, owner string, record incomingCodeRecord, grantID string, expires int64) (string, error) {
+	kind := incomingOAuthRecordKind(record.CIMDGeneration, oauthRefreshKind, oauthCIMDRefreshKind)
+	id := incomingRefreshID(kind, grantID)
+	if _, err := tx.ExecContext(ctx, "INSERT INTO bridge_tickets (digest,kind,owner,expires) VALUES ($1,$2,$3,$4)",
+		id, kind, owner, expires); err != nil {
+		return "", err
+	}
+	family := incomingRefreshFamily{
+		ClientID: record.ClientID, RedirectURI: record.RedirectURI, Resource: record.Resource,
+		LinkID: record.LinkID, Generation: 1, ExpiresAt: expires,
+	}
+	if kind == oauthCIMDRefreshKind {
+		family.CIMDGeneration, family.CIMDIssuer = record.CIMDGeneration, o.origin
+	}
+	if err := o.core.store(ctx, tx, owner, kind, id, "", family); err != nil {
+		return "", err
+	}
+	return o.sealIncomingRefresh(kind, incomingRefreshClaims{Owner: owner, GrantID: grantID, Generation: 1})
+}
+
+// Refresh rotates a refresh token within its original grant. A verified
+// superseded token revokes the grant before the request returns ErrDenied.
+func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (IncomingOAuthTokens, error) {
+	claims, kind, err := o.openIncomingRefresh(q.RefreshToken)
+	if err != nil {
+		return IncomingOAuthTokens{}, err
+	}
+	if _, ok := o.clients[q.ClientID]; kind == oauthRefreshKind && !ok {
+		return IncomingOAuthTokens{}, ErrDenied
+	}
+	id := incomingRefreshID(kind, claims.GrantID)
+	var result IncomingOAuthTokens
+	err = o.core.write(ctx, func(tx *sql.Tx) error {
+		// SQLite acquires its write lock here. PostgreSQL serializes operations
+		// on this owner, including code redemption and account state changes.
+		var blocked bool
+		err := tx.QueryRowContext(ctx, "UPDATE bridge_accounts SET blocked=blocked WHERE id=$1 RETURNING blocked", claims.Owner).Scan(&blocked)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDenied
+		}
+		if err != nil {
+			return err
+		}
+		family, err := read[incomingRefreshFamily](ctx, o.core, tx, claims.Owner, kind, id)
+		if errors.Is(err, ErrNotFound) {
+			return ErrDenied
+		}
+		if err != nil {
+			return err
+		}
+		if family.ClientID != q.ClientID || family.Resource != q.Resource || claims.Generation > family.Generation ||
+			kind != incomingOAuthRecordKind(family.CIMDGeneration, oauthRefreshKind, oauthCIMDRefreshKind) ||
+			kind == oauthCIMDRefreshKind && family.CIMDIssuer != o.origin ||
+			kind == oauthRefreshKind && family.CIMDIssuer != "" {
+			return ErrDenied
+		}
+		request := IncomingOAuthRequest{ClientID: q.ClientID, RedirectURI: family.RedirectURI, CIMDGeneration: family.CIMDGeneration}
+		if _, pin, err := o.boundClient(ctx, tx, request, false); err != nil || kind == oauthCIMDRefreshKind && !pin.Refresh {
+			return ErrDenied
+		}
+		route, linked := strings.CutPrefix(q.Resource, o.origin+"/mcp/")
+		if family.LinkID == "" && q.Resource != o.origin+"/mcp" ||
+			family.LinkID != "" && (!linked || !oauthNonceValid(route)) {
+			return ErrDenied
+		}
+		grant, err := o.core.lockGrant(ctx, tx, claims.Owner, claims.GrantID)
+		if errors.Is(err, ErrNotFound) {
+			return ErrDenied
+		}
+		if err != nil {
+			return err
+		}
+		if grant.Kind != "oauth" || grant.ID != claims.GrantID || grant.LinkID != family.LinkID ||
+			family.ExpiresAt <= time.Now().Unix() {
+			return ErrDenied
+		}
+		if claims.Generation < family.Generation {
+			if kind == oauthCIMDRefreshKind {
+				if _, pin, err := o.boundClient(ctx, tx, request, true); err != nil || !pin.Refresh || family.ExpiresAt <= time.Now().Unix() {
+					return ErrDenied
+				}
+			}
+			return remove(ctx, tx, claims.Owner, "grant", claims.GrantID)
+		}
+		if blocked || grant.Disabled || family.Generation == ^uint64(0) {
+			return ErrDenied
+		}
+		if linked {
+			link, err := o.core.lockGrant(ctx, tx, claims.Owner, grant.LinkID)
+			if errors.Is(err, ErrNotFound) {
+				return ErrDenied
+			}
+			if err != nil {
+				return err
+			}
+			if !incomingOAuthLinkMatches(link, grant.LinkID, route) {
+				return ErrDenied
+			}
+		}
+		if err := o.pruneExpired(ctx, tx, claims.Owner); err != nil {
+			return err
+		}
+		// Keep cleanup from deleting the family between validation and update.
+		var confirmed string
+		err = tx.QueryRowContext(ctx, `
+			UPDATE bridge_tickets SET expires=expires
+			WHERE owner=$1 AND kind=$2 AND digest=$3 AND expires>$4 RETURNING digest`,
+			claims.Owner, kind, id, time.Now().Unix()).Scan(&confirmed)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDenied
+		}
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		if family.ExpiresAt <= now.Unix() {
+			return ErrDenied
+		}
+		expires := min(family.ExpiresAt, now.Add(oauthAccessTTL).Unix())
+		var binding *incomingAccessCIMD
+		if kind == oauthCIMDRefreshKind {
+			_, pin, err := o.boundClient(ctx, tx, request, true)
+			expires = min(expires, pin.ExpiresAt.Unix())
+			if err != nil || !pin.Refresh || expires <= time.Now().Unix() {
+				return ErrDenied
+			}
+			binding = &incomingAccessCIMD{ClientID: family.ClientID, RedirectURI: family.RedirectURI, Generation: family.CIMDGeneration}
+		}
+		family.Generation++
+		claims.Generation = family.Generation
+		if err := o.core.store(ctx, tx, claims.Owner, kind, id, "", family); err != nil {
+			return err
+		}
+		result.RefreshToken, err = o.sealIncomingRefresh(kind, claims)
+		if err != nil {
+			return err
+		}
+		result.IncomingOAuthToken, err = o.issueIncomingAccess(ctx, tx, claims.Owner, claims.GrantID, family.Resource, expires, binding)
+		return err
+	})
+	if err != nil {
+		return IncomingOAuthTokens{}, err
+	}
+	if result.AccessToken == "" {
+		return IncomingOAuthTokens{}, ErrDenied
+	}
+	return result, nil
+}

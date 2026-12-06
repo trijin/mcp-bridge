@@ -1,0 +1,40 @@
+{{define "content"}}
+{{$s := .Data.Settings}}
+<section class="panel">
+  <h2>Настройки экземпляра</h2>
+  <form method="post" action="/admin/settings" class="stack form-width">
+    {{template "csrf" .}}
+    <label>Регистрация<select name="registration">{{range .Data.Registrations}}<option value="{{.Value}}" {{if eq .Value $s.Registration}}selected{{end}}>{{.Label}}</option>{{end}}</select></label>
+    <label>Доступ к приватным сетям<select name="private_mode">{{range .Data.Modes}}<option value="{{.Value}}" {{if eq .Value $s.PrivateMode}}selected{{end}}>{{.Label}}</option>{{end}}</select></label>
+    <label>Разрешённые IP и подсети<textarea name="cidrs" rows="3" placeholder="192.168.1.0/24">{{.Data.CIDRs}}</textarea></label>
+    <p class="hint">Укажите по одному IP-адресу или подсети CIDR на строку. В режиме «Разрешены все приватные сети» обычные приватные адреса разрешены автоматически. Для новых точных правил loopback и служебных узлов требуется отдельная настройка. При смене сетевого режима удалите такие записи из списка.</p>
+    <button type="submit">Сохранить настройки</button>
+  </form>
+</section>
+<section class="panel section-actions">
+  <div class="section-heading"><h2>Аккаунты</h2>
+    {{if eq $s.Registration "user-invite" "admin-invite"}}<a class="button" href="/invite">Создать приглашение</a>{{end}}
+  </div>
+  {{if eq $s.Registration "admin-create"}}
+  <form method="post" action="/admin/accounts" class="stack form-width section-actions">
+    {{template "csrf" .}}
+    <label>Логин<input type="text" name="login" maxlength="100" required autocomplete="off"></label>
+    <label>Пароль<input type="password" name="password" minlength="8" maxlength="72" required autocomplete="new-password"></label>
+    <button type="submit">Создать обычный аккаунт</button>
+  </form>
+  {{end}}
+  <div class="table-scroll"><table>
+    <thead><tr><th scope="col">Логин</th><th scope="col">Роль</th><th scope="col">Действия</th></tr></thead>
+    <tbody>{{range .Data.Accounts}}
+      <tr><th scope="row">{{.Login}}</th><td>{{if .Admin}}Администратор{{else}}Пользователь{{end}}{{if .Locked}} · Защищён окружением{{end}}</td>
+      <td>{{if not .Locked}}
+        <form method="post" action="/admin/accounts/{{.ID}}" class="actions">
+          {{template "csrf" $}}
+          {{if .Admin}}<button type="submit" class="quiet" name="action" value="demote">Снять роль</button>
+          {{else}}<button type="submit" class="quiet" name="action" value="promote">Назначить администратором</button>{{end}}
+        </form>
+      {{else}}<span class="hint">Защищённый аккаунт</span>{{end}}</td></tr>
+    {{end}}</tbody>
+  </table></div>
+</section>
+{{end}}

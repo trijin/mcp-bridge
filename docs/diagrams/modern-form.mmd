@@ -1,0 +1,28 @@
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "DejaVu Sans, sans-serif"
+    actorBkg: "#e6efff"
+    actorBorder: "#a5b8d4"
+    noteBkgColor: "#f1f5f9"
+    noteBorderColor: "#bccbdd"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+---
+sequenceDiagram
+    participant C as Клиент<br/>2026-07-28
+    participant B as MCP Bridge
+    participant U as Upstream<br/>2026-07-28
+    C->>B: POST · tools/call, ID 1<br/>Клиент объявляет поддержку форм
+    Note over B: Проверка права
+    B->>U: POST · tools/call
+    U-->>B: input_required · запрос формы
+    B-->>C: input_required · ID 1<br/>Форма и requestState Bridge
+    Note over C: Показ формы<br/>и получение ответа
+    C->>B: Новый POST · tools/call, ID 2<br/>Те же аргументы, requestState<br/>и inputResponses
+    Note over B: Проверка прав и привязки<br/>При отзыве права — отказ
+    B->>U: Новый POST · tools/call<br/>Тот же upstream, один раз
+    U-->>B: Результат инструмента
+    B-->>C: Ответ на новый POST · результат, ID 2

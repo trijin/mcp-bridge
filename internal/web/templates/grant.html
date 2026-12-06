@@ -1,0 +1,65 @@
+{{define "content"}}
+{{$g := .Data.Grant}}
+<p><a href="/access">← Токены и ссылки</a></p>
+{{if and (eq $g.Kind "link") (not $g.Protected)}}
+  <p class="alert">{{template "anonymous" .}} Пока доступ включён, любой обладатель URL получает все разрешения ссылки.</p>
+{{end}}
+{{if $g.ID}}
+<div class="actions section-actions">
+  <form method="post" action="/access/{{$g.ID}}/state">
+    {{template "csrf" .}}
+    <input type="hidden" name="edit_stamp" value="{{.Data.EditStamp}}">
+    {{if $g.Disabled}}<button type="submit" name="state" value="enabled">Включить доступ</button>
+    {{else}}<button type="submit" class="danger" name="state" value="disabled">Отключить доступ</button>{{end}}
+  </form>
+  <form method="post" action="/access/{{$g.ID}}/reveal">
+    {{template "csrf" .}}
+    <button type="submit" class="quiet">{{if eq $g.Kind "link"}}Показать URL MCP{{else}}Показать полный токен{{end}}</button>
+  </form>
+</div>
+{{end}}
+<form method="post" action="{{.Data.Action}}" class="panel stack">
+  {{template "csrf" .}}
+  <label>Название<input type="text" name="name" value="{{$g.Name}}" maxlength="512" required></label>
+  {{if $g.ID}}
+    <input type="hidden" name="edit_stamp" value="{{.Data.EditStamp}}">
+    <p class="hint">{{template "grant-kind" $g}}</p>
+    {{if and (eq $g.Kind "link") $g.Protected}}<p class="hint">Для входа по этой ссылке используйте токен своего аккаунта. Доступ определяется правами ссылки.</p>{{end}}
+    {{if eq $g.Kind "token"}}<p class="hint">Предъявите токен при подключении к общему адресу <code>/mcp</code>.</p>{{end}}
+  {{else}}
+    <fieldset class="stack">
+      <legend>Способ подключения</legend>
+      {{if eq $g.Kind "token"}}<label class="check"><input type="radio" name="mode" value="token" checked> Токен MCP</label>{{end}}
+      <label class="check"><input type="radio" name="mode" value="protected"{{if eq $g.Kind "link"}} checked{{end}}> Ссылка с авторизацией владельца</label>
+      <label class="check"><input type="radio" name="mode" value="anonymous"> Ссылка {{template "anonymous" .}}</label>
+      <div class="alert stack">
+        <p>{{template "anonymous" .}} Любой обладатель адреса получит все разрешения ссылки.</p>
+        <label class="check"><input type="checkbox" name="acknowledge"> Я понимаю, что ссылка без авторизации предоставляет доступ любому обладателю адреса.</label>
+      </div>
+    </fieldset>
+  {{end}}
+  {{if .Data.Sources}}
+  <label>Права как у<select name="copy_from"><option value="">Использовать настройки ниже</option>
+    {{range .Data.Sources}}<option value="{{.ID}}">{{template "grant-policy-source" .}}</option>{{end}}
+  </select></label>
+  <p class="hint">При сохранении копируются текущие права выбранного источника. Дальнейшие изменения независимы.</p>
+  {{end}}
+  <label class="check"><input type="checkbox" name="all" {{if .Data.All}}checked{{end}}> Все подключения и инструменты, включая новые</label>
+  {{if not $g.ID}}<p class="hint">Оставьте эту отметку снятой и настройте конкретные подключения после создания либо скопируйте сохранённые права.</p>{{end}}
+  <button type="submit">Сохранить доступ</button>
+</form>
+{{if $g.ID}}
+<section class="panel section-actions">
+  <h2>Права по подключениям</h2>
+  {{if .Data.All}}<p class="hint">Выбраны все инструменты. Доступ к ресурсам и промптам задаётся отдельно для каждого подключения.</p>{{end}}
+  {{if .Data.Items}}
+  <div class="item-list">
+    {{range .Data.Items}}<a class="item" href="/access/{{$g.ID}}/policy/{{.ID}}">
+      <span><strong>{{.Name}}</strong><small>{{if or $.Data.All .All}}Все инструменты{{else if not .Selected}}Выборочный доступ отключён{{else}}Сохранённые права · {{.SelectedTools}}{{end}}{{if .ResourcesAndPrompts}} · Ресурсы и промпты{{end}}</small></span>
+      {{if .Unavailable}}<span class="warning-tag">Недоступно</span>{{end}}
+    </a>{{end}}
+  </div>
+  {{else}}<p class="hint">Добавьте подключение в разделе «Подключения», чтобы выбрать отдельные инструменты.</p>{{end}}
+</section>
+{{end}}
+{{end}}

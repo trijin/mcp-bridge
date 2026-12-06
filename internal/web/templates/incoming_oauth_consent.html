@@ -1,0 +1,65 @@
+{{define "content"}}
+{{$data := .Data}}
+<p>Клиент <strong>{{$data.ClientName}}</strong>{{if $data.ClientHost}} с домена <strong>{{$data.ClientHost}}</strong>{{end}} запрашивает доступ к {{if $data.Protected}}защищённой индивидуальной ссылке MCP{{if $data.LinkName}} <strong>{{$data.LinkName}}</strong>{{end}}{{else}}общему адресу <code>/mcp</code>{{end}}. Адрес возврата клиента — <strong>{{$data.CallbackHost}}</strong>.</p>
+{{if $data.Inactive}}
+<p class="alert">Индивидуальная ссылка больше недоступна.</p>
+{{else}}
+<p>{{if $data.ClientHost}}Срок доступа CIMD ограничен закреплением клиента.{{else}}Клиент сможет обновлять доступ до 30 дней после обмена кода.{{end}} Отозвать авторизацию можно в разделе «Токены и ссылки».</p>
+{{if $data.Sources}}
+<form method="post" action="{{$data.Action}}" class="stack">
+  {{template "csrf" .}}
+  <fieldset class="stack">
+    <legend>Права как у…</legend>
+    <label>Источник прав
+      <select name="copy_from" required>
+        <option value="">Выберите токен, ссылку или OAuth-авторизацию</option>
+        {{range $data.Sources}}<option value="{{.ID}}">{{template "grant-policy-source" .}}</option>{{end}}
+      </select>
+    </label>
+    <p>При подтверждении копируются текущие права источника. Дальнейшие изменения прав источника и нового доступа независимы.</p>
+    <p>Проверить права источника можно в разделе <a href="/access" target="_blank" rel="noopener noreferrer">«Токены и ссылки»</a>.</p>
+    <div class="actions"><button type="submit" name="decision" value="approve">Скопировать права и разрешить доступ</button></div>
+  </fieldset>
+</form>
+{{end}}
+<form method="post" action="{{$data.Action}}" class="stack" {{if not $data.Protected}}id="oauth-consent-policy"{{end}}>
+  {{template "csrf" .}}
+  {{if $data.Protected}}
+  <p>Клиент получит доступ по действующим правам ссылки. Изменения этих прав будут применяться и к клиенту.</p>
+  {{if $data.All}}<p>Разрешены все подключения и инструменты, включая новые.</p>{{end}}
+  {{else}}
+  {{if $data.Sources}}<p><strong>Выбрать права вручную</strong></p>{{end}}
+  <input type="hidden" name="catalog_stamp" value="{{$data.CatalogStamp}}">
+  <label class="check"><input type="checkbox" name="allow" value="all"> Все подключения и инструменты, включая новые</label>
+  <p>Доступ к ресурсам, шаблонам ресурсов и промптам выбирается отдельно для каждого подключения.</p>
+  {{end}}
+  {{range $i, $upstream := $data.Upstreams}}
+  <fieldset>
+    <legend>{{$upstream.Name}}{{if $upstream.Unavailable}} · недоступно{{end}}</legend>
+    <p><a href="{{$upstream.Path}}" target="_blank" rel="noopener noreferrer">{{if $upstream.Host}}{{$upstream.Host}}{{else}}Карточка подключения{{end}}{{if $upstream.DuplicateName}} · {{$upstream.ID}}{{end}}</a></p>
+    {{if $data.Protected}}
+    {{if $upstream.All}}<p>Все инструменты, включая новые.</p>
+    {{else if $upstream.Tools}}
+    <ul>{{range $upstream.Tools}}<li><code>{{.}}</code></li>{{end}}</ul>
+    {{else}}<p>В текущем каталоге нет разрешённых инструментов.</p>{{end}}
+    {{if $upstream.ResourcesAndPrompts}}<p>Разрешены ресурсы, шаблоны ресурсов и промпты.</p>{{end}}
+    {{else}}
+    <label class="check"><input type="checkbox" name="allow" value="{{printf "%d:all" $i}}"> Все инструменты, включая новые</label>
+    <label class="check"><input type="checkbox" name="allow" value="{{printf "%d:resources" $i}}"> Ресурсы, шаблоны ресурсов и промпты</label>
+    {{range $j, $name := $upstream.Tools}}
+    <label class="check tool-check"><input type="checkbox" name="allow" value="{{printf "%d:%d" $i $j}}"> <code>{{$name}}</code></label>
+    {{end}}
+    {{end}}
+  </fieldset>
+  {{else}}
+  {{if not $data.All}}<p>Нет подключений для выдачи доступа.</p>{{end}}
+  {{end}}
+  <div class="actions"><button type="submit" name="decision" value="approve">Разрешить доступ</button></div>
+</form>
+{{if not $data.Protected}}<script src="/static/incoming_oauth_consent.js" defer></script>{{end}}
+{{end}}
+<form method="post" action="{{$data.Action}}" class="stack">
+  {{template "csrf" .}}
+  <div class="actions"><button type="submit" name="decision" value="deny" class="quiet">Отклонить</button></div>
+</form>
+{{end}}

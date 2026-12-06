@@ -1,0 +1,11 @@
+{{define "content"}}
+<div class="actions section-actions"><a class="button" href="/upstreams/new">Добавить подключение</a></div>
+{{if .Data}}
+<div class="item-list">
+  {{range .Data}}<a class="item" href="/upstreams/{{.ID}}">
+    <span><strong>{{.Name}}</strong><small>Инструменты в каталоге · {{.ToolCount}}</small></span>
+    {{if .Unavailable}}<span class="warning-tag">Недоступно</span>{{end}}
+  </a>{{end}}
+</div>
+{{else}}<p class="hint">Подключений пока нет.</p>{{end}}
+{{end}}

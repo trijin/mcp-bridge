@@ -1,0 +1,5 @@
+{{define "content"}}
+{{if .Data}}<ul class="plain-list panel">
+  {{range .Data}}<li><strong>{{.Label}}</strong> <time class="hint">{{.At.UTC.Format "2006-01-02 15:04:05 UTC"}}</time><p>{{.Text}}</p></li>{{end}}
+</ul>{{else}}<p class="hint">Сообщений пока нет.</p>{{end}}
+{{end}}

@@ -1,0 +1,141 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+)
+
+const (
+	incomingProtectedResourceMetadataPath = "/.well-known/oauth-protected-resource"
+	incomingAuthorizationMetadataPath     = "/.well-known/oauth-authorization-server"
+	incomingAuthorizationPath             = "/oauth/authorize"
+	incomingTokenPath                     = "/oauth/token"
+)
+
+type incomingResourceMetadata struct {
+	Resource             string   `json:"resource"`
+	AuthorizationServers []string `json:"authorization_servers"`
+	BearerMethods        []string `json:"bearer_methods_supported"`
+}
+
+type incomingAuthorizationMetadata struct {
+	Issuer                string   `json:"issuer"`
+	AuthorizationEndpoint string   `json:"authorization_endpoint"`
+	TokenEndpoint         string   `json:"token_endpoint"`
+	ResponseTypes         []string `json:"response_types_supported"`
+	ResponseModes         []string `json:"response_modes_supported"`
+	GrantTypes            []string `json:"grant_types_supported"`
+	TokenAuthMethods      []string `json:"token_endpoint_auth_methods_supported"`
+	ChallengeMethods      []string `json:"code_challenge_methods_supported"`
+	IssuerInResponse      bool     `json:"authorization_response_iss_parameter_supported"`
+	CIMD                  bool     `json:"client_id_metadata_document_supported,omitempty"`
+}
+
+func (b CoreBackend) incomingOAuthResource(ctx context.Context, path, origin string) (string, bool) {
+	if b.DB == nil || b.IncomingOAuth == nil || origin != b.IncomingOAuth.Origin() {
+		return "", false
+	}
+	return b.DB.IncomingOAuthResource(ctx, b.IncomingOAuth, path)
+}
+
+func (b CoreBackend) incomingOAuthModes(ctx context.Context) (bool, bool, bool) {
+	return b.IncomingOAuth.IncomingOAuthModes(ctx)
+}
+
+func (h *incomingHandler) oauthResource(ctx context.Context, path string) (string, bool) {
+	if b, ok := h.backend.(interface {
+		incomingOAuthResource(context.Context, string, string) (string, bool)
+	}); ok {
+		return b.incomingOAuthResource(ctx, path, h.origin)
+	}
+	return "", false
+}
+
+func (h *incomingHandler) serveOAuthDiscovery(w http.ResponseWriter, r *http.Request) bool {
+	path := r.URL.Path
+	if !isIncomingOAuthDiscoveryPath(path) {
+		return false
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if _, ok := h.oauthResource(r.Context(), "/mcp"); !ok {
+		http.NotFound(w, r)
+		return true
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return true
+	}
+	if r.URL.EscapedPath() != path || r.URL.ForceQuery || r.URL.RawQuery != "" {
+		http.NotFound(w, r)
+		return true
+	}
+	var document any
+	if path == incomingAuthorizationMetadataPath {
+		grants := []string{"authorization_code", "refresh_token"}
+		var cimd bool
+		if backend, ok := h.backend.(interface {
+			incomingOAuthModes(context.Context) (bool, bool, bool)
+		}); ok {
+			var static, refresh bool
+			static, cimd, refresh = backend.incomingOAuthModes(r.Context())
+			if !static && !cimd {
+				http.NotFound(w, r)
+				return true
+			}
+			if !refresh {
+				grants = grants[:1]
+			}
+		}
+		document = incomingAuthorizationMetadata{
+			Issuer:                h.origin,
+			AuthorizationEndpoint: h.origin + incomingAuthorizationPath,
+			TokenEndpoint:         h.origin + incomingTokenPath,
+			ResponseTypes:         []string{"code"},
+			ResponseModes:         []string{"query"},
+			GrantTypes:            grants,
+			TokenAuthMethods:      []string{"none"},
+			ChallengeMethods:      []string{"S256"},
+			IssuerInResponse:      true,
+			CIMD:                  cimd,
+		}
+	} else if resource, ok := h.oauthResource(r.Context(), strings.TrimPrefix(path, incomingProtectedResourceMetadataPath)); ok {
+		document = incomingResourceMetadata{
+			Resource:             resource,
+			AuthorizationServers: []string{h.origin},
+			BearerMethods:        []string{"header"},
+		}
+	}
+	if document == nil {
+		http.NotFound(w, r)
+		return true
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(document)
+	return true
+}
+
+// IsIncomingOAuthEndpoint reports which paths belong to the OAuth protocol handlers.
+func IsIncomingOAuthEndpoint(path string) bool {
+	return path == incomingTokenPath || isIncomingOAuthDiscoveryPath(path)
+}
+
+func isIncomingOAuthDiscoveryPath(path string) bool {
+	return path == incomingAuthorizationMetadataPath || path == incomingProtectedResourceMetadataPath ||
+		strings.HasPrefix(path, incomingProtectedResourceMetadataPath+"/")
+}
+
+func (h *incomingHandler) unauthorized(w http.ResponseWriter, r *http.Request) {
+	challenge := "Bearer"
+	// The metadata resource must match the URL that produced the challenge.
+	if r.URL.RawQuery == "" && !r.URL.ForceQuery {
+		path := r.URL.EscapedPath()
+		if _, ok := h.oauthResource(r.Context(), path); ok {
+			challenge += ` resource_metadata="` + h.origin + incomingProtectedResourceMetadataPath + path + `"`
+		}
+	}
+	w.Header().Set("WWW-Authenticate", challenge)
+	http.Error(w, "доступ закрыт", http.StatusUnauthorized)
+}

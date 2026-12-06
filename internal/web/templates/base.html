@@ -1,0 +1,38 @@
+{{define "base"}}<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}} · MCP Bridge</title>
+  <link rel="stylesheet" href="/static/bridge.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="/">MCP Bridge</a>
+      {{if .Account.ID}}
+      <nav aria-label="Кабинет">
+<a href="/" {{if eq .Section "home"}}aria-current="page"{{end}}>Кабинет</a>
+        <a href="/upstreams" {{if eq .Section "upstreams"}}aria-current="page"{{end}}>Подключения</a>
+        <a href="/access" {{if eq .Section "access"}}aria-current="page"{{end}}>Токены и ссылки</a>
+        <a href="/notifications" {{if eq .Section "notifications"}}aria-current="page"{{end}}>Уведомления</a>
+        <a href="/inbox" {{if eq .Section "inbox"}}aria-current="page"{{end}}>Почта</a>
+        {{if .Account.Admin}}<a href="/admin" {{if eq .Section "admin"}}aria-current="page"{{end}}>Управление</a>{{end}}
+      </nav>
+      <form method="post" action="/logout" class="logout">
+        {{template "csrf" .}}<span>{{.Account.Login}}</span><button type="submit" class="quiet">Выйти</button>
+      </form>
+      {{end}}
+    </div>
+  </header>
+  <main id="main" class="{{if .Account.ID}}workspace{{else}}workspace public{{end}}">
+    <h1>{{.Title}}</h1>
+    {{if .Error}}<p class="alert" role="alert">{{.Error}}</p>{{end}}
+    {{template "content" .}}
+  </main>
+</body>
+</html>{{end}}
+{{define "csrf"}}<input type="hidden" name="csrf" value="{{.CSRF}}">{{end}}
+{{define "anonymous"}}<span class="warning-tag"><span aria-hidden="true">▲</span> Без авторизации</span>{{end}}
+{{define "grant-kind"}}{{if eq .Kind "link"}}Индивидуальная ссылка{{else if eq .Kind "oauth"}}OAuth-авторизация{{else}}Токен MCP{{end}}{{end}}
+{{define "grant-policy-source"}}{{if and (eq .Kind "link") (not .Protected)}}🔺 Без авторизации · {{end}}{{.Name}} · {{template "grant-kind" .}}{{if .DuplicateName}} · {{.ID}}{{end}}{{end}}

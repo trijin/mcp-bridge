@@ -1,0 +1,33 @@
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "DejaVu Sans, sans-serif"
+    actorBkg: "#e6efff"
+    actorBorder: "#a5b8d4"
+    noteBkgColor: "#f1f5f9"
+    noteBorderColor: "#bccbdd"
+  sequence:
+    mirrorActors: false
+    actorMargin: 65
+---
+sequenceDiagram
+    participant C as Клиент<br/>Streamable HTTP 2026-07-28
+    participant B as MCP Bridge
+    participant U as Upstream
+    C->>B: POST · subscriptions/listen<br/>toolsListChanged = true, ID 1
+    Note over B: Проверка доступа<br/>и исходного списка
+    B-->>C: SSE · notifications/subscriptions/acknowledged<br/>Согласованный фильтр, ID подписки 1
+    C->>B: Отдельный POST · tools/list, ID 2
+    B-->>C: Текущий доступный список, ID 2
+    B->>U: Ручное или плановое обновление каталога
+    U-->>B: Полный список инструментов
+    Note over B: Сохранение каталога<br/>и проверка доступного списка
+    opt Доступный список изменился
+        B-->>C: Тот же SSE · notifications/tools/list_changed<br/>ID подписки 1, без данных инструментов
+        C->>B: Отдельный POST · tools/list, ID 3
+        B-->>C: Новый доступный список, ID 3
+    end
+    opt Штатное завершение со стороны Bridge
+        B-->>C: Тот же SSE · complete, ID 1<br/>Поток закрывается
+    end

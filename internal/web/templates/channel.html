@@ -1,0 +1,25 @@
+{{define "content"}}
+{{$c := .Data.Channel}}
+<p><a href="/notifications">← Уведомления</a></p>
+{{if not .Data.Fields}}
+<div class="actions">{{range .Data.Kinds}}<a class="button quiet" href="/notifications/channels/new?kind={{.Value}}">{{.Label}}</a>{{end}}</div>
+{{else}}
+<form class="panel stack form-width" method="post" action="/notifications/channels/{{if $c.ID}}{{$c.ID}}{{else}}new{{end}}" autocomplete="off">
+  {{template "csrf" .}}
+  {{if $c.ID}}<input type="hidden" name="revision" value="{{.Data.Revision}}">{{else}}<input type="hidden" name="kind" value="{{$c.Kind}}">{{end}}
+  <label>Название<input type="text" name="name" value="{{$c.Name}}" required></label>
+  {{if $c.ID}}<p class="hint">Сохранённые параметры скрыты. Заполните только поля, которые хотите изменить. При смене адреса сервиса укажите учётные данные заново или явно снимите необязательную авторизацию.</p>{{end}}
+  {{range .Data.Fields}}<label>{{.Label}}<input type="{{.Type}}" name="{{.Key}}" placeholder="{{.Placeholder}}" spellcheck="false" {{if eq .Type "password"}}autocomplete="new-password"{{end}}></label>{{end}}
+  {{if eq $c.Kind "telegram"}}<p class="hint">{{if $c.ID}}Чтобы вернуть стандартный Bot API, введите https://api.telegram.org.{{else}}При пустом URL используется https://api.telegram.org.{{end}}</p>{{end}}
+  {{if and $c.ID (eq $c.Kind "email" "ntfy")}}
+    <label class="check"><input type="checkbox" name="clear_auth"> {{if eq $c.Kind "email"}}Удалить сохранённый логин и пароль SMTP{{else}}Удалить сохранённый токен{{end}}</label>
+  {{end}}
+  <label class="check"><input type="checkbox" name="enabled" {{if $c.Enabled}}checked{{end}}> Канал включён</label>
+  <button type="submit">Сохранить канал</button>
+</form>
+{{if $c.ID}}<details class="section-actions">
+  <summary>Удалить канал</summary>
+  <form method="post" action="/notifications/channels/{{$c.ID}}/delete" class="section-actions">{{template "csrf" .}}<button type="submit" class="danger">Удалить канал</button></form>
+</details>{{end}}
+{{end}}
+{{end}}

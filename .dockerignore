@@ -1,0 +1,16 @@
+.git
+**/.env
+**/.env.*
+**/data
+**/backup
+**/backups
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.dump
+**/*.bak
+mcp-bridge
+mcp-bridge.exe

@@ -1,0 +1,31 @@
+{{define "content"}}
+<p><a href="/access">Токены и ссылки</a></p>
+{{$data := .Data}}
+<p>OAuth-авторизация <code>{{$data.ID}}</code>{{if $data.Disabled}} · отключена{{end}}</p>
+{{if $data.Linked}}
+<p>Защищённая индивидуальная ссылка{{if $data.LinkName}} <strong>{{$data.LinkName}}</strong>{{end}}</p>
+{{else}}<p>Общий адрес <code>/mcp</code></p>{{end}}
+{{if $data.LinkUnavailable}}
+<p class="alert">Индивидуальная ссылка недоступна или отключена.</p>
+{{else}}
+<h2>{{if $data.Linked}}Действующие права ссылки{{else}}Действующие права авторизации{{end}}</h2>
+{{if $data.All}}<p>Разрешены все подключения и инструменты, включая новые.</p>{{end}}
+{{range $data.Upstreams}}
+<fieldset>
+  <legend>{{.Name}}{{if .Unavailable}} · недоступно{{end}}</legend>
+  <p><a href="{{.Path}}">{{if .Host}}{{.Host}}{{else}}Карточка подключения{{end}}{{if .DuplicateName}} · {{.ID}}{{end}}</a></p>
+  {{if .All}}<p>Все инструменты, включая новые.</p>
+  {{else if .Tools}}<ul>{{range .Tools}}<li><code>{{.}}</code></li>{{end}}</ul>
+  {{else}}<p>В текущем каталоге нет разрешённых инструментов.</p>{{end}}
+  {{if .ResourcesAndPrompts}}<p>Разрешены ресурсы, шаблоны ресурсов и промпты.</p>{{end}}
+</fieldset>
+{{else}}
+{{if not $data.All}}<p>Нет разрешённых подключений.</p>{{end}}
+{{end}}
+{{end}}
+<form method="post" action="{{$data.Action}}" class="stack">
+  {{template "csrf" .}}
+  <p>После отзыва клиенту потребуется заново запросить доступ.</p>
+  <div class="actions"><button type="submit" class="danger">Отозвать авторизацию</button></div>
+</form>
+{{end}}

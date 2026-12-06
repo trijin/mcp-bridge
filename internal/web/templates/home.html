@@ -1,0 +1,10 @@
+{{define "content"}}
+<div class="cards">
+  <a class="card" href="/upstreams"><h2>Подключения MCP</h2><p>Настройте внешние серверы и обновите их каталоги.</p></a>
+  <a class="card" href="/access"><h2>Токены и ссылки</h2><p>Настройте доступ к инструментам для MCP-клиентов.</p></a>
+  <a class="card" href="/notifications"><h2>Уведомления</h2><p>Каналы доставки и выбор событий.</p></a>
+  <a class="card" href="/inbox"><h2>Внутренняя почта</h2><p>События подключений и ошибки доставки.</p></a>
+  {{if .Account.Admin}}<a class="card" href="/admin"><h2>Управление</h2><p>Аккаунты, регистрация и доступ к приватным сетям.</p></a>{{end}}
+  {{if .Data}}<a class="card" href="/invite"><h2>Пригласить пользователя</h2><p>Создайте одноразовую ссылку для регистрации.</p></a>{{end}}
+</div>
+{{end}}

@@ -1,0 +1,80 @@
+{{define "content"}}
+{{$u := .Data}}
+<p><a href="/upstreams">← Все подключения</a></p>
+{{if $u.CatalogNotice}}<p role="status">{{$u.CatalogNotice}}</p>{{end}}
+{{if $u.OAuthNotice}}<p role="status">{{$u.OAuthNotice}}</p>{{end}}
+<div class="columns">
+  <section class="panel">
+    <h2>Настройки</h2>
+    <form class="stack" method="post" action="/upstreams/{{if $u.ID}}{{$u.ID}}{{else}}new{{end}}">
+      {{template "csrf" .}}
+      {{if $u.ID}}<input type="hidden" name="revision" value="{{$u.Revision}}">{{end}}
+      <label>Название<input type="text" name="name" value="{{$u.Name}}" required maxlength="512"></label>
+      {{if $u.Origin}}<p class="hint">Сохранённый сервер <strong>{{$u.Origin}}</strong></p>{{end}}
+      <label>{{if $u.ID}}Новый URL MCP{{else}}URL MCP{{end}}
+        <input type="url" name="url" placeholder="https://service.example/mcp" autocomplete="off" {{if not $u.ID}}required{{end}} {{if $u.ID}}aria-describedby="upstream-url-hint"{{end}}>
+      </label>
+      {{if $u.ID}}<p class="hint" id="upstream-url-hint">Полный адрес может содержать секрет. Оставьте поле пустым, чтобы сохранить адрес.</p>{{end}}
+      <label>Транспорт<select name="transport">{{range $u.Transports}}<option value="{{.Value}}" {{if eq $u.Transport .Value}}selected{{end}}>{{.Label}}</option>{{end}}</select></label>
+      <label>Авторизация<select name="auth" required>
+        {{if not $u.SupportedAuth}}<option value="" selected disabled>Выберите новый способ авторизации</option>{{end}}
+        {{range $u.AuthTypes}}<option value="{{.Value}}" {{if eq $u.Auth .Value}}selected{{end}}>{{.Label}}</option>{{end}}
+      </select></label>
+      <label>Bearer-токен<input type="password" name="bearer" autocomplete="new-password"></label>
+      <label>HTTP-заголовки в JSON<textarea name="headers" rows="3" autocomplete="off" spellcheck="false" placeholder='{"X-API-Key":"…"}'></textarea></label>
+      {{if $u.OAuthEnabled}}
+      <details {{if $u.OAuthConfigured}}open{{end}}>
+        <summary>Параметры OAuth</summary>
+        <div class="stack">
+          <label>Issuer<input type="url" name="oauth_issuer" autocomplete="off" placeholder="https://issuer.example"></label>
+          {{if $u.OAuthCIMDAvailable}}<p class="hint">Для CIMD укажите issuer. Bridge использует свой опубликованный идентификатор публичного клиента.</p>{{end}}
+          <p class="hint">Для динамической регистрации укажите issuer. Регистрация начнётся по кнопке авторизации после сохранения подключения.</p>
+          <details {{if eq $u.Auth "oauth"}}open{{end}}>
+            <summary>Параметры предварительно зарегистрированного клиента</summary>
+            <div class="stack">
+              <label>Client ID<input type="text" name="oauth_client_id" autocomplete="off"></label>
+              <label>Аутентификация клиента<select name="oauth_method">
+                <option value="">Выберите при настройке клиента</option>
+                <option value="none">Публичный клиент</option>
+                <option value="client_secret_basic">Client Secret Basic</option>
+                <option value="client_secret_post">Client Secret POST</option>
+              </select></label>
+              <label>Client secret<input type="password" name="oauth_client_secret" autocomplete="new-password"></label>
+            </div>
+          </details>
+        </div>
+      </details>
+      {{end}}
+      <p class="hint">{{if $u.ID}}Пустое поле сохраняет учётные данные, если адрес и способ авторизации прежние. Для нового адреса введите новые данные.{{else}}Заполните поле выбранного способа авторизации.{{end}}</p>
+      <button type="submit">Сохранить подключение</button>
+    </form>
+  </section>
+  {{if $u.ID}}
+  <section class="panel">
+    <p><a href="/upstreams/{{$u.ID}}/debug">Журнал отладки</a></p>
+    {{if and $u.OAuthEnabled $u.OAuthConfigured}}
+    <form method="post" action="/upstreams/{{$u.ID}}/oauth/start" class="section-actions">
+      {{template "csrf" .}}
+      <input type="hidden" name="revision" value="{{$u.Revision}}">
+      <button type="submit">{{if $u.OAuthReady}}Авторизовать OAuth заново{{else if $u.OAuthDynamic}}Начать авторизацию с динамической регистрацией{{else}}Авторизовать OAuth{{end}}</button>
+    </form>
+    {{end}}
+    <h2>Каталог инструментов</h2>
+    {{if $u.Unavailable}}<p class="alert" role="status">Подключение отмечено как недоступное. Ниже последний сохранённый каталог.</p>{{end}}
+    {{if and (or $u.SupportedAuth (eq $u.Auth "oauth-cimd")) (or (not $u.OAuthConfigured) $u.OAuthReady)}}<form method="post" action="/upstreams/{{$u.ID}}/refresh" class="section-actions">
+      {{template "csrf" .}}<button type="submit" class="quiet">Обновить каталог</button>
+    </form>{{else}}<p class="hint">Настройте действующую авторизацию, чтобы обновить каталог.</p>{{end}}
+    {{if $u.Tools}}<ul class="plain-list">{{range $u.Tools}}<li><code>{{.Name}}</code>{{if .Description}}<p>{{.Description}}</p>{{end}}</li>{{end}}</ul>
+    {{else}}<p class="hint">В сохранённом каталоге пока нет инструментов.</p>{{end}}
+  </section>
+  {{end}}
+</div>
+{{if $u.ID}}
+<details class="section-actions">
+  <summary>Удалить подключение</summary>
+  <form method="post" action="/upstreams/{{$u.ID}}/delete" class="section-actions">
+    {{template "csrf" .}}<button type="submit" class="danger">Удалить подключение</button>
+  </form>
+</details>
+{{end}}
+{{end}}

@@ -1,0 +1,21 @@
+services:
+  bridge:
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      - "${BRIDGE_BIND:-127.0.0.1}:8080:8080"
+    environment:
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Укажите ENCRYPTION_KEY в .env}
+      FIRST_REGISTER_INVITE: ${FIRST_REGISTER_INVITE:-}
+      LOCKED_ADMINS: ${LOCKED_ADMINS:-}
+      DATABASE_DRIVER: ${DATABASE_DRIVER:-sqlite}
+      DATABASE_DSN: ${DATABASE_DSN:-}
+      HEALTH_CHECK_INTERVAL: ${HEALTH_CHECK_INTERVAL:-1m}
+      INCOMING_OAUTH_CLIENTS_JSON: ${INCOMING_OAUTH_CLIENTS_JSON:-}
+    volumes:
+      - state:/state
+
+volumes:
+  state:

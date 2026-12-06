@@ -1,0 +1,10 @@
+{{define "content"}}
+{{if .OAuthCallbackHref}}
+{{if .OAuthCallbackMessage}}<p>{{.OAuthCallbackMessage}}</p>{{end}}
+<p><a {{.OAuthCallbackHref}} rel="noopener noreferrer">Продолжить на {{.OAuthHost}}</a></p>
+{{else if .OAuthURL}}
+<p><a href="{{.OAuthURL}}" rel="noopener noreferrer">Продолжить на {{.OAuthHost}}</a></p>
+{{else}}
+<p><a href="/">Вернуться в кабинет</a></p>
+{{end}}
+{{end}}

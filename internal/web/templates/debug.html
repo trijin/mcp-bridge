@@ -1,0 +1,29 @@
+{{define "content"}}
+{{$d := .Data}}
+<p><a href="/upstreams/{{$d.ID}}">← {{$d.Name}}</a></p>
+<section class="panel stack">
+  <p>Запись аргументов и результатов для этого подключения {{if $d.Enabled}}включена{{else}}выключена{{end}}. Данные вызовов могут содержать конфиденциальные сведения.</p>
+  <form method="post" action="/upstreams/{{$d.ID}}/debug">
+    {{template "csrf" .}}
+    <input type="hidden" name="revision" value="{{$d.Revision}}">
+    <input type="hidden" name="capture_revision" value="{{$d.DebugRevision}}">
+    <input type="hidden" name="capture" value="{{if $d.Enabled}}on{{else}}off{{end}}">
+    <button type="submit">{{if $d.Enabled}}Выключить запись{{else}}Включить запись{{end}}</button>
+  </form>
+</section>
+<div class="actions section-actions">
+  <a href="/upstreams/{{$d.ID}}/debug?view=saved" {{if eq $d.View "saved"}}aria-current="page"{{end}}>Записи</a>
+  <a href="/upstreams/{{$d.ID}}/debug?view=legacy" {{if eq $d.View "legacy"}}aria-current="page"{{end}}>Записи прежних версий</a>
+</div>
+{{if $d.View}}
+{{if eq $d.View "legacy"}}<p class="hint">В прежнем формате отдельные страницы могут быть пустыми. Если есть ссылка «Дальше», просмотр можно продолжить.</p>{{end}}
+{{with $d.Entry}}
+<article class="panel section-actions">
+  <p><time class="hint">{{.At.UTC.Format "2006-01-02 15:04:05 UTC"}}</time></p>
+  <h2>Аргументы</h2><pre class="debug-json">{{printf "%s" .Args}}</pre>
+  <h2>Результат</h2><pre class="debug-json">{{printf "%s" .Result}}</pre>
+</article>
+{{else}}<p class="hint section-actions">На этой странице нет записей подключения.</p>{{end}}
+{{if $d.Next}}<p><a href="{{$d.Next}}">Дальше</a></p>{{end}}
+{{end}}
+{{end}}

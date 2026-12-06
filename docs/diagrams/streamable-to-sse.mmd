@@ -1,0 +1,26 @@
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "DejaVu Sans, sans-serif"
+    actorBkg: "#e6efff"
+    actorBorder: "#a5b8d4"
+    noteBkgColor: "#f1f5f9"
+    noteBorderColor: "#bccbdd"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+---
+sequenceDiagram
+    participant C as Клиент<br/>Streamable HTTP
+    participant B as MCP Bridge
+    participant U as Upstream<br/>HTTP+SSE
+    C->>B: POST /mcp · tools/call, ID 1
+    Note over B: Авторизация клиента<br/>и проверка права
+    B->>U: GET · открыть SSE
+    U-->>B: SSE · endpoint с адресом POST
+    Note over B,U: Реквизиты upstream из настроек Bridge<br/>Для GET и POST, если требуются
+    Note over B: Повторная проверка<br/>после рукопожатия
+    B->>U: POST на endpoint · tools/call
+    U-->>B: SSE · результат инструмента
+    B-->>C: Ответ на POST · результат, ID 1

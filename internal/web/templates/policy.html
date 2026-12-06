@@ -1,0 +1,38 @@
+{{define "content"}}
+{{$p := .Data}}
+<p><a href="/access/{{$p.Grant.ID}}">← {{$p.Grant.Name}}</a></p>
+{{if and (eq $p.Grant.Kind "link") (not $p.Grant.Protected)}}
+<p class="alert">{{template "anonymous" .}} Пока доступ включён, любой обладатель URL получает все разрешения ссылки.</p>
+{{end}}
+{{if $p.Connection.Unavailable}}<p class="alert" role="status">Подключение недоступно. Показан последний известный каталог.</p>{{end}}
+<div class="actions section-actions">
+  <a href="{{$p.CurrentTab}}" {{if not $p.Retained}}aria-current="page"{{end}}>Текущий каталог</a>
+  <a href="{{$p.RetainedTab}}" {{if $p.Retained}}aria-current="page"{{end}}>Сохранённые права вне каталога</a>
+</div>
+<form method="post" action="{{$p.Action}}" class="panel stack">
+  {{template "csrf" .}}
+  <input type="hidden" name="edit_stamp" value="{{$p.EditStamp}}">
+  <input type="hidden" name="catalog_stamp" value="{{$p.CatalogStamp}}">
+  <label class="check"><input type="checkbox" name="selected" {{if $p.Connection.Selected}}checked{{end}}> Разрешить это подключение</label>
+  <label class="check"><input type="checkbox" name="all_tools" {{if $p.Connection.All}}checked{{end}}> Все инструменты, включая новые</label>
+  <label class="check"><input type="checkbox" name="resources_and_prompts" {{if $p.Connection.ResourcesAndPrompts}}checked{{end}}> Все ресурсы и промпты подключения, включая новые</label>
+  <p class="hint">Для ресурсов и промптов отметьте «Разрешить это подключение» и «Все ресурсы и промпты подключения».</p>
+  {{if $p.Connection.All}}<p class="hint">Отдельные отметки вступят в силу после снятия отметки «Все инструменты».</p>{{end}}
+  {{if $p.All}}<p class="hint">Общий доступ уже разрешает все инструменты. Право на ресурсы и промпты задаётся здесь отдельно.</p>{{end}}
+  <fieldset class="stack nested">
+    <legend>{{if $p.Retained}}Сохранённые права на инструменты вне каталога{{else}}Текущие инструменты{{end}}</legend>
+    {{if $p.Retained}}<p class="hint">При возвращении инструмента сохранённое право снова будет действовать. Снимите его отметку, чтобы удалить выбор.</p>{{end}}
+    {{if $p.Tools}}
+    {{range $p.Tools}}<label class="check tool-check"><input type="checkbox" name="tool" value="{{.Index}}" {{if .Checked}}checked{{end}}> <code>{{.Name}}</code></label>{{end}}
+    {{else}}<p class="hint">На этой странице нет инструментов.</p>{{end}}
+  </fieldset>
+  <button type="submit">Сохранить права</button>
+</form>
+{{if gt $p.Pages 1}}
+<div class="actions section-actions" aria-label="Страницы инструментов">
+  {{if $p.Previous}}<a href="{{$p.Previous}}">Предыдущая</a>{{end}}
+  <span>Страница {{$p.Page}} из {{$p.Pages}}</span>
+  {{if $p.Next}}<a href="{{$p.Next}}">Следующая</a>{{end}}
+</div>
+{{end}}
+{{end}}

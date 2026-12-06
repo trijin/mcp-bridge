@@ -1,0 +1,43 @@
+{{define "content"}}
+{{$p := .Data}}
+<div class="columns">
+  <section class="panel">
+    <div class="section-heading"><h2>Каналы</h2><a class="button" href="/notifications/channels/new">Добавить канал</a></div>
+    {{if $p.Channels}}<ul class="plain-list">{{range $p.Channels}}<li><a href="/notifications/channels/{{.ID}}">{{.Name}}</a> <span class="hint">{{.Kind}}{{if not .Enabled}} · Выключен{{end}}</span></li>{{end}}</ul>
+    {{else}}<p class="hint">Внешних каналов пока нет.</p>{{end}}
+  </section>
+  <section class="panel">
+    <h2>Задержка оповещения о сбое</h2>
+    <form method="post" action="/notifications/threshold" class="stack">
+      {{template "csrf" .}}
+      <label>Порог для всех подключений, секунды<input type="number" name="seconds" min="0" value="{{$p.Seconds}}" required></label>
+      <p class="hint">Событие появляется во внутренней почте при обнаружении сбоя.</p>
+      <button type="submit">Сохранить порог</button>
+    </form>
+  </section>
+</div>
+{{if $p.Channels}}
+<section class="panel section-actions">
+  <h2>Маршрутизация</h2>
+  <p class="hint">Отметки действуют для новых уведомлений. События в очереди используют маршруты, выбранные при постановке. При отправке проверяется, включён ли канал.</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th scope="col">Событие</th>{{range $p.Channels}}<th scope="col">{{.Name}}{{if not .Enabled}}<br><small>Выключен</small>{{end}}</th>{{end}}</tr></thead>
+    <tbody>{{range $p.Rows}}{{$e := .Event}}<tr><th scope="row">{{$e.Label}}</th>
+      {{range .Cells}}<td><form method="post" action="/notifications/routes">
+        {{template "csrf" $}}
+        <input type="hidden" name="event" value="{{$e.Value}}">
+        <input type="hidden" name="channel" value="{{.Channel.ID}}">
+        <input type="hidden" name="page" value="{{$p.Number}}">
+        <input type="hidden" name="current" value="{{if .Checked}}on{{else}}off{{end}}">
+        <button type="submit" class="quiet" aria-pressed="{{.Checked}}" aria-label="{{$e.Label}} → {{.Channel.Name}}">{{if .Checked}}✓{{else}}—{{end}}</button>
+      </form></td>{{end}}
+    </tr>{{end}}</tbody>
+  </table></div>
+  {{if gt $p.Pages 1}}<div class="actions section-actions">
+    {{if $p.Previous}}<a href="{{$p.Previous}}">Предыдущая</a>{{end}}
+    <span>Страница каналов {{$p.Number}} из {{$p.Pages}}</span>
+    {{if $p.Next}}<a href="{{$p.Next}}">Следующая</a>{{end}}
+  </div>{{end}}
+</section>
+{{end}}
+{{end}}

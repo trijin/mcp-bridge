@@ -1,0 +1,544 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	incomingFeatureLimit   = 10000
+	incomingResourcePrefix = "mcp-bridge-"
+)
+
+const legacyResourceNotFound = -32002
+
+var (
+	errIncomingFeature       = &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "внешний MCP недоступен для этой операции"}
+	errIncomingCapability    = &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "подключение не поддерживает эту возможность MCP"}
+	errIncomingPromptParams  = &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "промпт или его аргументы недоступны"}
+	errIncomingPromptContent = &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "тип содержимого промпта недоступен в этой версии MCP"}
+)
+
+// The RFC 3986 IPvFuture syntax is valid in a URI authority, but net/url
+// accepts only IPv6 in brackets. Validate the rest with an IPv6 placeholder.
+var incomingIPvFuture = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#@\[\]]*@)?(\[[vV][0-9a-fA-F]+\.[a-zA-Z0-9._~!$&'()*+,;=:-]+\])(?::[0-9]*)?(?:[/?#]|$)`)
+
+func incomingResourceScheme(id string) string {
+	return fmt.Sprintf("%s%x-", incomingResourcePrefix, sha256.Sum256([]byte(id)))
+}
+
+// Change only the scheme prefix. All URI-template expressions stay in their
+// original positions relative to the upstream URI (RFC 6570).
+func incomingResourceURI(uri string) bool {
+	for i := 0; i < len(uri); i++ {
+		c := uri[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			strings.ContainsRune("-._~:/?#[]@!$&'()*+,;=%", rune(c))) {
+			return false
+		}
+	}
+	if _, err := url.PathUnescape(uri); err != nil {
+		return false
+	}
+	u, err := url.Parse(uri)
+	if err != nil {
+		if match := incomingIPvFuture.FindStringSubmatchIndex(uri); match != nil {
+			u, err = url.Parse(uri[:match[2]] + "[::1]" + uri[match[3]:])
+		}
+	}
+	return err == nil && u.IsAbs()
+}
+
+func incomingFeatureUpstream(a Access, alias string, prompt bool) (Upstream, string, error) {
+	u, name, err := matchingFeatureUpstream(a, alias, prompt)
+	if err != nil {
+		return Upstream{}, "", err
+	}
+	if prompt {
+		raw, err := base64.RawURLEncoding.DecodeString(name)
+		if err == nil && len(raw) > 0 && utf8.Valid(raw) && base64.RawURLEncoding.EncodeToString(raw) == name {
+			return u, string(raw), nil
+		}
+	} else if incomingResourceURI(name) {
+		return u, name, nil
+	}
+	return Upstream{}, "", errIncomingDenied
+}
+
+func matchingFeatureUpstream(a Access, alias string, prompt bool) (Upstream, string, error) {
+	for _, u := range a.Upstreams {
+		if !u.ResourcesAndPrompts {
+			continue
+		}
+		prefix := incomingResourceScheme(u.ID)
+		if prompt {
+			prefix = incomingNamespace(u.ID)
+		}
+		if name, ok := strings.CutPrefix(alias, prefix); ok {
+			return u, name, nil
+		}
+	}
+	return Upstream{}, "", errIncomingDenied
+}
+
+func (h *incomingHandler) freshFeature(ctx context.Context, id incomingIdentity, before Upstream, allowRotatedOAuth bool) error {
+	a, err := h.resolve(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, u := range a.Upstreams {
+		sameCredentials := u.AuthError == before.AuthError && maps.Equal(u.Headers, before.Headers)
+		if u.ID == before.ID && u.ResourcesAndPrompts && u.AuthRevision == before.AuthRevision &&
+			u.URL == before.URL && u.Transport == before.Transport && u.authOAuth == before.authOAuth &&
+			(sameCredentials || allowRotatedOAuth && u.authOAuth) {
+			return nil
+		}
+	}
+	return errIncomingDenied
+}
+
+func (h *incomingHandler) incomingFeature(ctx context.Context, id incomingIdentity, method, version string, req mcp.Request) (mcp.Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	a, err := h.resolve(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// Independent protocol negotiation, preserving cancellation and deadline.
+	deadline, _ := ctx.Deadline()
+	upstreamCtx, cancelUpstream := context.WithDeadline(context.Background(), deadline)
+	defer cancelUpstream()
+	stop := context.AfterFunc(ctx, cancelUpstream)
+	defer stop()
+	responses := &responseReader{method: method, remaining: maxResponseSize}
+	switch r := req.(type) {
+	case *mcp.CompleteRequest:
+		return h.completeFeature(ctx, upstreamCtx, id, a, version, r.Params, responses)
+	case *mcp.ReadResourceRequest:
+		if r.Params == nil || r.Params.InputResponses != nil || r.Params.RequestState != "" {
+			return nil, errIncomingDenied
+		}
+		u, uri, err := incomingFeatureUpstream(a, r.Params.URI, false)
+		if err != nil {
+			return nil, err
+		}
+		fields, err := h.readFeature(ctx, upstreamCtx, id, u, responses, func(cs *mcp.ClientSession) error {
+			result, err := cs.ReadResource(upstreamCtx, &mcp.ReadResourceParams{URI: uri})
+			if err != nil {
+				var rpc *jsonrpc.Error
+				if errors.As(err, &rpc) && (rpc.Code == legacyResourceNotFound || rpc.Code == jsonrpc.CodeInvalidParams) {
+					code := rpc.Code
+					if version >= incomingStatelessVersion {
+						code = jsonrpc.CodeInvalidParams
+					} else if rpc.Code == legacyResourceNotFound || cs.InitializeResult().ProtocolVersion >= incomingStatelessVersion {
+						code = legacyResourceNotFound
+					}
+					return &jsonrpc.Error{Code: code, Message: "ресурс недоступен"}
+				}
+				return errIncomingFeature
+			}
+			if result == nil || result.NeedsInput() || result.InputRequests != nil {
+				return errIncomingFeature
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := rewriteFeatureArray(fields, "contents", func(item featureFields) error {
+			return item.rewriteURI("uri", u.ID)
+		}); err != nil {
+			return nil, err
+		}
+		return incomingFeatureResult(fields, version, true)
+	case *mcp.GetPromptRequest:
+		if r.Params == nil || r.Params.InputResponses != nil || r.Params.RequestState != "" {
+			return nil, errIncomingDenied
+		}
+		u, name, err := incomingFeatureUpstream(a, r.Params.Name, true)
+		if err != nil {
+			return nil, err
+		}
+		fields, err := h.readFeature(ctx, upstreamCtx, id, u, responses, func(cs *mcp.ClientSession) error {
+			result, err := cs.GetPrompt(upstreamCtx, &mcp.GetPromptParams{Name: name, Arguments: r.Params.Arguments})
+			var rpc *jsonrpc.Error
+			if errors.As(err, &rpc) && rpc.Code == jsonrpc.CodeInvalidParams {
+				return errIncomingPromptParams
+			}
+			if err != nil || result == nil || result.NeedsInput() || result.InputRequests != nil {
+				return errIncomingFeature
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := rewriteFeatureArray(fields, "messages", func(item featureFields) error {
+			return item.rewritePromptMessage(u.ID, version)
+		}); err != nil {
+			return nil, err
+		}
+		return incomingFeatureResult(fields, version, false)
+	default:
+		return h.listFeatures(ctx, upstreamCtx, id, a, version, req, responses)
+	}
+}
+
+func (h *incomingHandler) featureSession(ctx context.Context, u Upstream, responses *responseReader) (*mcp.ClientSession, error) {
+	if ctx.Err() != nil {
+		return nil, errIncomingFeature
+	}
+	client := mcp.NewClient(implementation, &mcp.ClientOptions{
+		Capabilities: &mcp.ClientCapabilities{}, Logger: slog.New(slog.DiscardHandler),
+		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
+	})
+	client.AddSendingMiddleware(uncachedCatalogPages)
+	return openSession(ctx, h.client, u, client, nil, false, responses)
+}
+
+func featureSupported(cs *mcp.ClientSession, method string) bool {
+	init := cs.InitializeResult()
+	if init == nil || init.Capabilities == nil {
+		return false
+	}
+	if strings.HasPrefix(method, "prompts/") {
+		return init.Capabilities.Prompts != nil
+	}
+	return init.Capabilities.Resources != nil
+}
+
+type featureFields map[string]json.RawMessage
+
+// Decode exact keys to prevent repeated fields from replacing a protocol field.
+func exactFeatureObject(raw json.RawMessage) featureFields {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return nil
+	}
+	fields := make(featureFields)
+	for decoder.More() {
+		key, err := decoder.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || fields[name] != nil {
+			return nil
+		}
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return nil
+		}
+		fields[name] = value
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
+		return nil
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil
+	}
+	return fields
+}
+
+func featurePage(raw json.RawMessage) (featureFields, *string, error) {
+	fields := exactFeatureObject(raw)
+	if fields == nil || !utf8.Valid(raw) {
+		return nil, nil, errIncomingFeature
+	}
+	var next *string
+	if raw := fields["nextCursor"]; raw != nil && (json.Unmarshal(raw, &next) != nil || next == nil) {
+		return nil, nil, errIncomingFeature
+	}
+	return fields, next, nil
+}
+
+func (f featureFields) string(key string) string {
+	var value string
+	_ = json.Unmarshal(f[key], &value)
+	return value
+}
+
+func (f featureFields) setString(key, value string) { f[key], _ = json.Marshal(value) }
+
+func (f featureFields) rewriteURI(key, upstream string) error {
+	uri := f.string(key)
+	if !incomingResourceURI(uri) {
+		return errIncomingFeature
+	}
+	f.setString(key, incomingResourceScheme(upstream)+uri)
+	return nil
+}
+
+func (f featureFields) rewritePromptMessage(upstream, version string) error {
+	var content featureFields
+	if json.Unmarshal(f["content"], &content) != nil || content == nil {
+		return errIncomingFeature
+	}
+	switch content.string("type") {
+	case "audio":
+		if version < "2025-03-26" {
+			return errIncomingPromptContent
+		}
+		return nil
+	case "resource_link":
+		if version < "2025-06-18" {
+			return errIncomingPromptContent
+		}
+		if err := content.rewriteURI("uri", upstream); err != nil {
+			return err
+		}
+	case "resource":
+		var resource featureFields
+		if json.Unmarshal(content["resource"], &resource) != nil || resource == nil {
+			return errIncomingFeature
+		}
+		if err := resource.rewriteURI("uri", upstream); err != nil {
+			return err
+		}
+		content["resource"], _ = json.Marshal(resource)
+	default:
+		return nil
+	}
+	f["content"], _ = json.Marshal(content)
+	return nil
+}
+
+func rewriteFeatureArray(fields featureFields, key string, rewrite func(featureFields) error) error {
+	var items []featureFields
+	if json.Unmarshal(fields[key], &items) != nil || items == nil {
+		return errIncomingFeature
+	}
+	for _, item := range items {
+		if item == nil {
+			return errIncomingFeature
+		}
+		if err := rewrite(item); err != nil {
+			return err
+		}
+	}
+	fields[key], _ = json.Marshal(items)
+	return nil
+}
+
+func (h *incomingHandler) readFeature(ctx, upstreamCtx context.Context, id incomingIdentity, u Upstream, responses *responseReader,
+	call func(*mcp.ClientSession) error,
+) (featureFields, error) {
+	u, err := h.prepareUpstream(ctx, id, u)
+	if err != nil {
+		return nil, errIncomingFeature
+	}
+	cs, err := h.featureSession(upstreamCtx, u, responses)
+	if err != nil {
+		return nil, errIncomingFeature
+	}
+	defer cs.Close()
+	if err := h.freshFeature(ctx, id, u, false); err != nil {
+		return nil, err
+	}
+	if !featureSupported(cs, responses.method) {
+		return nil, errIncomingCapability
+	}
+	if err := call(cs); err != nil {
+		return nil, err
+	}
+	var fields featureFields
+	if json.Unmarshal(responses.take(), &fields) != nil || fields == nil {
+		return nil, errIncomingFeature
+	}
+	return fields, nil
+}
+
+type featureListCall func(context.Context, *mcp.ClientSession, string) error
+
+func listResourceTemplates(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
+	_, err := cs.ListResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{Cursor: cursor})
+	return err
+}
+
+func (h *incomingHandler) listFeatures(ctx, upstreamCtx context.Context, id incomingIdentity, a Access,
+	version string, req mcp.Request, responses *responseReader,
+) (mcp.Result, error) {
+	var field, itemKey, cursor string
+	var call featureListCall
+	switch r := req.(type) {
+	case *mcp.ListResourcesRequest:
+		field, itemKey = "resources", "uri"
+		if r.Params != nil {
+			cursor = r.Params.Cursor
+		}
+		call = func(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
+			_, err := cs.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
+			return err
+		}
+	case *mcp.ListResourceTemplatesRequest:
+		field, itemKey = "resourceTemplates", "uriTemplate"
+		if r.Params != nil {
+			cursor = r.Params.Cursor
+		}
+		call = listResourceTemplates
+	case *mcp.ListPromptsRequest:
+		field, itemKey = "prompts", "name"
+		if r.Params != nil {
+			cursor = r.Params.Cursor
+		}
+		call = func(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
+			_, err := cs.ListPrompts(ctx, &mcp.ListPromptsParams{Cursor: cursor})
+			return err
+		}
+	default:
+		return nil, errIncomingFeature
+	}
+	if cursor != "" {
+		return nil, errIncomingDenied
+	}
+	items := make(map[string]featureFields)
+	aliases := make([]string, 0)
+	for _, u := range a.Upstreams {
+		if !u.ResourcesAndPrompts {
+			continue
+		}
+		err := h.featurePages(ctx, upstreamCtx, id, u, responses, call, func(fields featureFields) error {
+			var page []featureFields
+			if json.Unmarshal(fields[field], &page) != nil || page == nil || len(page) > incomingFeatureLimit-len(items) {
+				return errIncomingFeature
+			}
+			for _, item := range page {
+				name := item.string(itemKey)
+				if name == "" {
+					return errIncomingFeature
+				}
+				switch itemKey {
+				case "uri":
+					if err := item.rewriteURI(itemKey, u.ID); err != nil {
+						return err
+					}
+				case "uriTemplate":
+					item.setString(itemKey, incomingResourceScheme(u.ID)+name)
+				case "name":
+					item.setString(itemKey, incomingNamespace(u.ID)+base64.RawURLEncoding.EncodeToString([]byte(name)))
+				}
+				alias := item.string(itemKey)
+				if _, duplicate := items[alias]; duplicate {
+					return errIncomingFeature
+				}
+				items[alias] = item
+				aliases = append(aliases, alias)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.Sort(aliases)
+	ordered := make([]featureFields, 0, len(aliases))
+	for _, alias := range aliases {
+		ordered = append(ordered, items[alias])
+	}
+	data, err := json.Marshal(ordered)
+	if err != nil {
+		return nil, errIncomingFeature
+	}
+	return incomingFeatureResult(featureFields{field: data}, version, true)
+}
+
+func (h *incomingHandler) featurePages(ctx, upstreamCtx context.Context, id incomingIdentity, u Upstream,
+	responses *responseReader, call featureListCall, appendPage func(featureFields) error,
+) error {
+	if err := h.freshFeature(ctx, id, u, true); err != nil {
+		return err
+	}
+	u, err := h.prepareUpstream(ctx, id, u)
+	if err != nil {
+		return errIncomingFeature
+	}
+	cs, err := h.featureSession(upstreamCtx, u, responses)
+	if err != nil {
+		return errIncomingFeature
+	}
+	defer cs.Close()
+	if !featureSupported(cs, responses.method) {
+		return h.freshFeature(ctx, id, u, false)
+	}
+	cursors := make(map[string]bool)
+	var cursor *string
+	for len(cursors) < incomingFeatureLimit {
+		if err := h.freshFeature(ctx, id, u, false); err != nil {
+			return err
+		}
+		if err := call(upstreamCtx, cs, responses.requestCursor(responses.method, cursor)); err != nil {
+			return errIncomingFeature
+		}
+		fields, next, err := featurePage(responses.take())
+		if err != nil {
+			return err
+		}
+		if err := appendPage(fields); err != nil {
+			return err
+		}
+		if next == nil {
+			return nil
+		}
+		if cursors[*next] {
+			return errIncomingFeature
+		}
+		cursors[*next] = true
+		cursor = next
+	}
+	return errIncomingFeature
+}
+
+type incomingRawFeature struct {
+	mcp.ResultBase
+	raw json.RawMessage
+}
+
+func (r *incomingRawFeature) MarshalJSON() ([]byte, error) { return r.raw, nil }
+
+func incomingFeatureResult(fields featureFields, version string, cacheable bool) (mcp.Result, error) {
+	delete(fields, "inputRequests")
+	delete(fields, "requestState")
+	delete(fields, "ttlMs")
+	delete(fields, "cacheScope")
+	delete(fields, "resultType")
+	var meta featureFields
+	if raw := fields["_meta"]; raw != nil && json.Unmarshal(raw, &meta) != nil {
+		return nil, errIncomingFeature
+	}
+	delete(meta, mcp.MetaKeyServerInfo)
+	if version >= incomingStatelessVersion {
+		if meta == nil {
+			meta = make(featureFields)
+		}
+		meta[mcp.MetaKeyServerInfo], _ = json.Marshal(implementation)
+		fields["resultType"] = json.RawMessage(`"complete"`)
+		if cacheable {
+			fields["ttlMs"] = json.RawMessage("0")
+			fields["cacheScope"] = json.RawMessage(`"private"`)
+		}
+	}
+	if len(meta) > 0 {
+		fields["_meta"], _ = json.Marshal(meta)
+	} else {
+		delete(fields, "_meta")
+	}
+	data, err := json.Marshal(fields)
+	if err != nil || len(data) > maxResponseSize {
+		return nil, errIncomingFeature
+	}
+	return &incomingRawFeature{raw: data}, nil
+}

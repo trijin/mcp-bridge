@@ -1,0 +1,22 @@
+{{define "content"}}
+<div class="actions section-actions">
+  <a class="button" href="/access/new/link">Создать индивидуальную ссылку</a>
+  <a class="button quiet" href="/access/new">Создать токен</a>
+</div>
+{{if .Data.Manual}}
+<div class="item-list">
+  {{range .Data.Manual}}<a class="item" href="/access/{{.ID}}">
+    <span><strong>{{.Name}}</strong><small>{{template "grant-kind" .}}{{if .DuplicateName}} · {{.ID}}{{end}}{{if .Disabled}} · Отключено{{end}}</small></span>
+    {{if and (eq .Kind "link") (not .Protected)}}{{template "anonymous" .}}{{end}}
+  </a>{{end}}
+</div>
+{{else}}<p class="hint">Токенов и ссылок пока нет.</p>{{end}}
+<h2>OAuth-авторизации</h2>
+{{if .Data.OAuth}}
+<div class="item-list">
+  {{range .Data.OAuth}}<a class="item" href="/access/{{.ID}}/oauth">
+    <span><strong>{{.Name}}</strong><small>{{if .Linked}}Индивидуальная ссылка{{else}}Общий адрес{{end}} · {{.ID}}{{if .Disabled}} · Отключено{{end}}</small></span>
+  </a>{{end}}
+</div>
+{{else}}<p class="hint">OAuth-авторизаций пока нет.</p>{{end}}
+{{end}}

@@ -1,0 +1,20 @@
+{{define "content"}}
+<form class="panel stack" action="/{{.Data.Mode}}" method="post">
+  {{template "csrf" .}}
+  {{if and (eq .Data.Mode "login") (ne .Data.Next "/")}}<input type="hidden" name="next" value="{{.Data.Next}}">{{end}}
+  {{if .Data.OAuthContinuation}}<input type="hidden" name="oauth_continue" value="{{.Data.OAuthContinuation}}">{{end}}
+  {{if .Data.Initial}}<p class="hint">Первый аккаунт получит роль администратора.</p>{{end}}
+  <label>Логин<input type="text" name="login" value="{{.Data.Login}}" autocomplete="username" maxlength="100" required></label>
+  <label>Пароль
+    <input type="password" name="password" autocomplete="{{if eq .Data.Mode "login"}}current-password{{else}}new-password{{end}}" {{if eq .Data.Mode "register"}}minlength="8" maxlength="72"{{end}} required>
+  </label>
+  {{if .Data.ShowTicket}}
+  <label>{{if .Data.BootstrapSecret}}Код первоначальной регистрации{{else}}Код приглашения{{end}}
+    <input type="password" name="ticket" value="{{.Data.Ticket}}" autocomplete="off" required>
+  </label>
+  {{end}}
+  <button type="submit">{{if eq .Data.Mode "register"}}Создать аккаунт{{else}}Войти{{end}}</button>
+</form>
+{{if eq .Data.Mode "register"}}<p class="lower-link"><a href="/login">Войти в кабинет</a></p>
+{{else if .Data.CanRegister}}<p class="lower-link"><a href="/register">Зарегистрироваться</a></p>{{end}}
+{{end}}
