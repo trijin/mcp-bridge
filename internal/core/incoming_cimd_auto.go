@@ -314,13 +314,8 @@ func saveAutoCIMDHold(ctx context.Context, tx *sql.Tx, id autoCIMDIdentity, unti
 // checks in the OAuth writer transaction. It keeps existing longer holds.
 func retainAutoCIMD(ctx context.Context, tx *sql.Tx, observation IncomingAutoCIMDObservation, now, until time.Time) error {
 	id := observation.identity
-	state, err := readAutoCIMD(ctx, tx, id)
-	if err != nil {
+	if err := checkAutoCIMDObservation(ctx, tx, observation, now); err != nil {
 		return err
-	}
-	if observation.Generation == "" || state.Generation != observation.Generation ||
-		state.Revision != observation.revision || !now.Before(observation.until) {
-		return ErrIncomingOAuthClient
 	}
 	if !now.Before(until) || until.After(now.Add(autoCIMDMaxHold)) {
 		return ErrInvalid
@@ -329,6 +324,21 @@ func retainAutoCIMD(ctx context.Context, tx *sql.Tx, observation IncomingAutoCIM
 		return err
 	}
 	return saveAutoCIMDHold(ctx, tx, id, until)
+}
+
+func checkAutoCIMDObservation(ctx context.Context, tx *sql.Tx, observation IncomingAutoCIMDObservation, now time.Time) error {
+	id := observation.identity
+	state, err := readAutoCIMD(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if observation.Generation == "" || state.Generation != observation.Generation {
+		return ErrIncomingOAuthClient
+	}
+	if state.Revision != observation.revision || !now.Before(observation.until) {
+		return ErrIncomingAutoCIMDBusy
+	}
+	return nil
 }
 
 func makeAutoCIMDRoom(ctx context.Context, tx *sql.Tx, now time.Time) error {
@@ -380,10 +390,6 @@ func (o *IncomingOAuth) BeginIncomingAutoCIMD(ctx context.Context, owner, client
 }
 
 func (o *IncomingOAuth) beginIncomingAutoCIMD(ctx context.Context, owner, clientID, callback string, clock func() time.Time) (IncomingAutoCIMDObservation, *IncomingAutoCIMDLease, error) {
-	domain, valid := autoCIMDDomain(clientID)
-	if o.HasStaticClient(clientID) || !valid || !ValidIncomingOAuthRedirect(callback) {
-		return IncomingAutoCIMDObservation{}, nil, ErrIncomingOAuthClient
-	}
 	id := autoCIMDIdentity{o.origin, clientID, owner, callback}
 	var observation IncomingAutoCIMDObservation
 	var lease *IncomingAutoCIMDLease
@@ -400,45 +406,62 @@ func (o *IncomingOAuth) beginIncomingAutoCIMD(ctx context.Context, owner, client
 			return ErrIncomingOAuthClient
 		}
 		now := clock()
-		state, err := readAutoCIMD(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if state.Snapshot != nil && state.FreshUntil > now.UnixNano() {
-			if !slices.Contains(state.Snapshot.RedirectURIs, callback) {
-				return ErrIncomingOAuthClient
-			}
-			observation = observeAutoCIMD(id, state, *state.Snapshot, time.Unix(0, state.FreshUntil))
+		observation, lease, err = o.admitAutoCIMD(ctx, tx, control, id, now)
+		if err == nil && lease == nil {
 			return retainAutoCIMD(ctx, tx, observation, now, now.Add(autoCIMDAdmissionTTL))
 		}
-		if state.LeaseUntil > now.UnixNano() || state.RetryAt > now.UnixNano() || !control.allowStart(domain, owner, now) {
-			return ErrIncomingAutoCIMDBusy
-		}
-		if err := checkAutoCIMDHolds(ctx, tx, id, now); err != nil {
-			return err
-		}
-		if state.Revision == "" {
-			if err := makeAutoCIMDRoom(ctx, tx, now); err != nil {
-				return err
-			}
-			state.Revision = random()
-		}
-		state.Lease = random()
-		state.LeaseUntil = now.Add(autoCIMDLeaseTTL).UnixNano()
-		control.Starts = append(control.Starts, autoCIMDStart{state.Lease, domain, owner, now.UnixNano(), state.LeaseUntil})
-		if err := writeAutoCIMD(ctx, tx, id, state, now); err != nil {
-			return err
-		}
-		if err := saveAutoCIMDHold(ctx, tx, id, time.Unix(0, state.LeaseUntil)); err != nil {
-			return err
-		}
-		lease = &IncomingAutoCIMDLease{o.core, id, state.Lease, state.Revision, control.Revision, time.Unix(0, state.LeaseUntil)}
-		return saveAutoCIMDControl(ctx, tx, control)
+		return err
 	})
 	if err != nil {
 		return IncomingAutoCIMDObservation{}, nil, err
 	}
 	return observation, lease, nil
+}
+
+// admitAutoCIMD runs after the caller has locked and verified its operation,
+// mode, and any required generation. It reserves a slot without network I/O.
+func (o *IncomingOAuth) admitAutoCIMD(ctx context.Context, tx *sql.Tx, control autoCIMDControl, id autoCIMDIdentity, now time.Time) (IncomingAutoCIMDObservation, *IncomingAutoCIMDLease, error) {
+	var empty IncomingAutoCIMDObservation
+	domain, valid := autoCIMDDomain(id.clientID)
+	if o.HasStaticClient(id.clientID) || !valid || !ValidIncomingOAuthRedirect(id.callback) {
+		return empty, nil, ErrIncomingOAuthClient
+	}
+	state, err := readAutoCIMD(ctx, tx, id)
+	if err != nil {
+		return empty, nil, err
+	}
+	if state.Snapshot != nil && state.FreshUntil > now.UnixNano() {
+		if !slices.Contains(state.Snapshot.RedirectURIs, id.callback) {
+			return empty, nil, ErrIncomingOAuthClient
+		}
+		return observeAutoCIMD(id, state, *state.Snapshot, time.Unix(0, state.FreshUntil)), nil, nil
+	}
+	if state.LeaseUntil > now.UnixNano() || state.RetryAt > now.UnixNano() || !control.allowStart(domain, id.owner, now) {
+		return empty, nil, ErrIncomingAutoCIMDBusy
+	}
+	if err := checkAutoCIMDHolds(ctx, tx, id, now); err != nil {
+		return empty, nil, err
+	}
+	if state.Revision == "" {
+		if err := makeAutoCIMDRoom(ctx, tx, now); err != nil {
+			return empty, nil, err
+		}
+		state.Revision = random()
+	}
+	state.Lease = random()
+	state.LeaseUntil = now.Add(autoCIMDLeaseTTL).UnixNano()
+	control.Starts = append(control.Starts, autoCIMDStart{state.Lease, domain, id.owner, now.UnixNano(), state.LeaseUntil})
+	if err := writeAutoCIMD(ctx, tx, id, state, now); err != nil {
+		return empty, nil, err
+	}
+	deadline := time.Unix(0, state.LeaseUntil)
+	if err := saveAutoCIMDHold(ctx, tx, id, deadline); err != nil {
+		return empty, nil, err
+	}
+	if err := saveAutoCIMDControl(ctx, tx, control); err != nil {
+		return empty, nil, err
+	}
+	return empty, &IncomingAutoCIMDLease{o.core, id, state.Lease, state.Revision, control.Revision, deadline}, nil
 }
 
 // CompleteIncomingAutoCIMD fences by mode, exact identity, entry revision,

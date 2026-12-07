@@ -30,7 +30,10 @@ type incomingAccessRecord struct {
 	CIMD                     *incomingAccessCIMD `json:",omitempty"`
 }
 
-type incomingAccessCIMD struct{ ClientID, RedirectURI, Generation string }
+type incomingAccessCIMD struct {
+	ClientID, RedirectURI, Generation string
+	Automatic                         bool `json:",omitempty"`
+}
 
 func incomingVerifierValid(verifier string) bool {
 	return len(verifier) >= 43 && len(verifier) <= 128 && !strings.ContainsFunc(verifier, func(r rune) bool {
@@ -53,15 +56,15 @@ func (o *IncomingOAuth) redeemCode(ctx context.Context, q IncomingOAuthExchange,
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 	codeID := digest(q.Code)
 	var result IncomingOAuthTokens
-	err := o.core.write(ctx, func(tx *sql.Tx) error {
+	err := o.writeOAuth(ctx, func(tx *sql.Tx, step *autoOAuthStep) error {
 		// Lock the owner before reading mutable data. This also serializes
 		// redemption and replay on distinct Core instances, even while an
 		// uncommitted redemption is extending the original ticket lifetime.
 		var owner string
 		err := tx.QueryRowContext(ctx, `
 			UPDATE bridge_accounts SET blocked=FALSE WHERE blocked=FALSE AND id=(
-				SELECT owner FROM bridge_tickets WHERE digest=$1 AND kind IN ($2,$3)
-			) RETURNING id`, codeID, oauthCodeKind, oauthCIMDCodeKind).Scan(&owner)
+				SELECT owner FROM bridge_tickets WHERE digest=$1 AND kind IN ($2,$3,$4)
+			) RETURNING id`, codeID, oauthCodeKind, oauthCIMDCodeKind, oauthAutoCodeKind).Scan(&owner)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrDenied
 		}
@@ -74,8 +77,8 @@ func (o *IncomingOAuth) redeemCode(ctx context.Context, q IncomingOAuthExchange,
 		var kind string
 		err = tx.QueryRowContext(ctx, `
 			UPDATE bridge_tickets SET expires=expires
-			WHERE owner=$1 AND kind IN ($2,$4) AND digest=$3 RETURNING expires,kind`,
-			owner, oauthCodeKind, codeID, oauthCIMDCodeKind).Scan(&codeExpires, &kind)
+			WHERE owner=$1 AND kind IN ($2,$4,$5) AND digest=$3 RETURNING expires,kind`,
+			owner, oauthCodeKind, codeID, oauthCIMDCodeKind, oauthAutoCodeKind).Scan(&codeExpires, &kind)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrDenied
 		}
@@ -89,7 +92,7 @@ func (o *IncomingOAuth) redeemCode(ctx context.Context, q IncomingOAuthExchange,
 		if err != nil {
 			return err
 		}
-		if kind != incomingOAuthRecordKind(record.CIMDGeneration, oauthCodeKind, oauthCIMDCodeKind) ||
+		if kind != oauthFlowKind(record.CIMDGeneration, record.AutoGeneration, oauthCodeKind, oauthCIMDCodeKind, oauthAutoCodeKind) ||
 			record.ClientID != q.ClientID || record.RedirectURI != q.RedirectURI || record.Resource != q.Resource ||
 			subtle.ConstantTimeCompare([]byte(record.Challenge), []byte(challenge)) != 1 {
 			return ErrDenied
@@ -101,14 +104,25 @@ func (o *IncomingOAuth) redeemCode(ctx context.Context, q IncomingOAuthExchange,
 		if codeExpires <= time.Now().Unix() {
 			return ErrDenied
 		}
-		client, pin, err := o.boundClient(ctx, tx, IncomingOAuthRequest{
-			ClientID: q.ClientID, RedirectURI: q.RedirectURI, CIMDGeneration: record.CIMDGeneration,
-		}, true)
-		if err != nil {
-			return ErrDenied
-		}
-		if record.AccessDigest != "" {
+		automatic := kind == oauthAutoCodeKind
+		var client IncomingOAuthClient
+		var pin IncomingCIMDPin
+		if automatic && record.AccessDigest != "" {
+			if err := o.bindAutoOAuth(ctx, tx, step, owner, q.ClientID, q.RedirectURI, record.AutoGeneration, codeExpires, true); err != nil {
+				return err
+			}
 			return revokeIncomingReplay(ctx, tx, owner, record)
+		}
+		if !automatic {
+			client, pin, err = o.boundClient(ctx, tx, IncomingOAuthRequest{
+				ClientID: q.ClientID, RedirectURI: q.RedirectURI, CIMDGeneration: record.CIMDGeneration,
+			}, true)
+			if err != nil {
+				return ErrDenied
+			}
+			if record.AccessDigest != "" {
+				return revokeIncomingReplay(ctx, tx, owner, record)
+			}
 		}
 		grant := Grant{ID: random(), Name: client.Name, Kind: "oauth", LinkID: record.LinkID}
 		if grant.LinkID != "" {
@@ -130,6 +144,13 @@ func (o *IncomingOAuth) redeemCode(ctx context.Context, q IncomingOAuthExchange,
 			}
 			grant.Policy = *record.Policy
 		}
+		if automatic {
+			if err := o.bindAutoOAuth(ctx, tx, step, owner, q.ClientID, q.RedirectURI, record.AutoGeneration, codeExpires, false); err != nil {
+				return err
+			}
+			grant.Name = step.observation.Profile.ClientName
+			grant.AutoCIMD = &incomingAutoGrant{Issuer: o.origin, ClientID: q.ClientID, Generation: record.AutoGeneration}
+		}
 		now := time.Now()
 		if codeExpires <= now.Unix() {
 			return ErrDenied
@@ -145,10 +166,19 @@ func (o *IncomingOAuth) redeemCode(ctx context.Context, q IncomingOAuthExchange,
 		}
 		replayExpires := accessExpires
 		refresh := withRefresh && (binding == nil || pin.Refresh)
+		if automatic {
+			binding = &incomingAccessCIMD{ClientID: q.ClientID, RedirectURI: q.RedirectURI, Generation: record.AutoGeneration, Automatic: true}
+			refresh = withRefresh && step.observation.Profile.Refresh
+		}
 		if refresh {
 			replayExpires = now.Add(oauthRefreshTTL).Unix()
-			if binding != nil {
+			if kind == oauthCIMDCodeKind {
 				replayExpires = min(replayExpires, pin.ExpiresAt.Unix())
+			}
+		}
+		if automatic {
+			if err := retainAutoCIMD(ctx, tx, step.observation, now, time.Unix(replayExpires, 0)); err != nil {
+				return err
 			}
 		}
 		// Preserve the bindings for replay detection while issued tokens can
@@ -189,6 +219,9 @@ func (o *IncomingOAuth) issueIncomingAccess(ctx context.Context, tx *sql.Tx, own
 	kind := oauthAccessKind
 	if binding != nil {
 		kind = oauthCIMDAccessKind
+		if binding.Automatic {
+			kind = oauthAutoAccessKind
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO bridge_tickets (digest,kind,owner,expires) VALUES ($1,$2,$3,$4)",
 		id, kind, owner, expires); err != nil {
@@ -252,7 +285,7 @@ func (o *IncomingOAuth) ResolveAccess(ctx context.Context, link, bearer string) 
 	err := o.core.db.QueryRowContext(ctx, `
 		SELECT r.owner,r.value,t.kind FROM bridge_tickets t JOIN bridge_records r
 		ON r.owner=t.owner AND r.kind=t.kind AND r.id=t.digest
-		WHERE t.digest=$1 AND t.kind IN ($2,$4) AND t.expires>$3`, tokenID, oauthAccessKind, time.Now().Unix(), oauthCIMDAccessKind).Scan(&owner, &raw, &kind)
+		WHERE t.digest=$1 AND t.kind IN ($2,$4,$5) AND t.expires>$3`, tokenID, oauthAccessKind, time.Now().Unix(), oauthCIMDAccessKind, oauthAutoAccessKind).Scan(&owner, &raw, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrDenied
 	}
@@ -264,7 +297,9 @@ func (o *IncomingOAuth) ResolveAccess(ctx context.Context, link, bearer string) 
 		return "", Grant{}, err
 	}
 	if kind == oauthAccessKind && (len(o.clients) == 0 || token.CIMD != nil) ||
-		kind == oauthCIMDAccessKind && (token.CIMD == nil || token.CIMD.Generation == "") {
+		kind == oauthCIMDAccessKind && (token.CIMD == nil || token.CIMD.Generation == "" || token.CIMD.Automatic) ||
+		kind == oauthAutoAccessKind && (token.CIMD == nil || token.CIMD.Generation == "" || !token.CIMD.Automatic ||
+			o.autoLoader == nil || o.HasStaticClient(token.CIMD.ClientID)) {
 		return "", Grant{}, ErrDenied
 	}
 	resource := o.origin + "/mcp"
@@ -276,22 +311,30 @@ func (o *IncomingOAuth) ResolveAccess(ctx context.Context, link, bearer string) 
 	}
 	// Recheck the ticket together with the active owner and both grants so
 	// the authorization decision is based on a single database snapshot.
-	var linkedID, linkedRaw, catalogRaw sql.NullString
+	var autoID, autoClientID, autoGeneration string
+	if kind == oauthAutoAccessKind {
+		autoClientID, autoGeneration = token.CIMD.ClientID, token.CIMD.Generation
+		autoID = (autoCIMDIdentity{issuer: o.origin, clientID: autoClientID}).key()
+	}
+	var linkedID, linkedRaw, catalogRaw, confirmedAutoGeneration sql.NullString
 	err = o.core.db.QueryRowContext(ctx, `
-		SELECT g.value,l.id,l.value,c.value FROM bridge_tickets t
+		SELECT g.value,l.id,l.value,c.value,p.generation FROM bridge_tickets t
 		JOIN bridge_accounts a ON a.id=t.owner AND a.blocked=FALSE
 		JOIN bridge_records g ON g.owner=t.owner AND g.kind='grant' AND g.id=$1
 		LEFT JOIN bridge_records l ON l.owner=t.owner AND l.kind='grant' AND l.lookup=$2
 		LEFT JOIN bridge_config c ON c.id=$7 AND t.kind=$8
+		LEFT JOIN bridge_auto_cimd p ON t.kind=$9 AND p.id=$10 AND p.issuer=$11 AND p.client_id=$12 AND p.generation=$13
 		WHERE t.digest=$3 AND t.kind=$4 AND t.owner=$5 AND t.expires>$6`,
-		token.GrantID, digest(link), tokenID, kind, owner, time.Now().Unix(), incomingCIMDCatalog, oauthCIMDAccessKind).Scan(&raw, &linkedID, &linkedRaw, &catalogRaw)
+		token.GrantID, digest(link), tokenID, kind, owner, time.Now().Unix(), incomingCIMDCatalog, oauthCIMDAccessKind,
+		oauthAutoAccessKind, autoID, o.origin, autoClientID, autoGeneration).Scan(&raw, &linkedID, &linkedRaw, &catalogRaw, &confirmedAutoGeneration)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrDenied
 	}
 	if err != nil {
 		return "", Grant{}, err
 	}
-	if token.CIMD != nil && !o.validCIMDBearer(catalogRaw.String, *token.CIMD) {
+	if kind == oauthCIMDAccessKind && !o.validCIMDBearer(catalogRaw.String, *token.CIMD) ||
+		kind == oauthAutoAccessKind && !confirmedAutoGeneration.Valid {
 		return "", Grant{}, ErrDenied
 	}
 	var grant Grant
@@ -299,6 +342,10 @@ func (o *IncomingOAuth) ResolveAccess(ctx context.Context, link, bearer string) 
 		return "", Grant{}, err
 	}
 	if grant.Kind != "oauth" || grant.Disabled || grant.ID != token.GrantID || (grant.LinkID == "") != (link == "") {
+		return "", Grant{}, ErrDenied
+	}
+	if kind == oauthAutoAccessKind && !grant.AutoCIMD.matches(o.origin, autoClientID, autoGeneration) ||
+		kind != oauthAutoAccessKind && grant.AutoCIMD != nil {
 		return "", Grant{}, ErrDenied
 	}
 	if link != "" {

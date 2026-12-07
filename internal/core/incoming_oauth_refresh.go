@@ -30,6 +30,7 @@ type incomingRefreshFamily struct {
 	ExpiresAt                               int64
 	CIMDGeneration                          string `json:",omitempty"`
 	CIMDIssuer                              string `json:",omitempty"`
+	AutoGeneration                          string `json:",omitempty"`
 }
 
 type incomingRefreshClaims struct {
@@ -65,17 +66,21 @@ func (o *IncomingOAuth) openIncomingRefresh(token string) (incomingRefreshClaims
 	if err != nil {
 		return claims, "", ErrDenied
 	}
-	kind := oauthRefreshKind
-	plain, err := o.core.aead.Open(nil, nil, sealed, o.incomingRefreshContext(kind))
-	if err != nil {
-		kind = oauthCIMDRefreshKind
-		plain, err = o.core.aead.Open(nil, nil, sealed, o.incomingRefreshContext(kind))
+	for _, kind := range []string{oauthRefreshKind, oauthCIMDRefreshKind, oauthAutoRefreshKind} {
+		if kind == oauthAutoRefreshKind && o.autoLoader == nil {
+			break
+		}
+		plain, err := o.core.aead.Open(nil, nil, sealed, o.incomingRefreshContext(kind))
+		if err != nil {
+			continue
+		}
+		if json.Unmarshal(plain, &claims) != nil || claims.Owner == "" ||
+			!oauthNonceValid(claims.GrantID) || claims.Generation == 0 {
+			break
+		}
+		return claims, kind, nil
 	}
-	if err != nil || json.Unmarshal(plain, &claims) != nil ||
-		claims.Owner == "" || !oauthNonceValid(claims.GrantID) || claims.Generation == 0 {
-		return incomingRefreshClaims{}, "", ErrDenied
-	}
-	return claims, kind, nil
+	return incomingRefreshClaims{}, "", ErrDenied
 }
 
 func (o *IncomingOAuth) incomingRefreshContext(kind string) []byte {
@@ -84,7 +89,7 @@ func (o *IncomingOAuth) incomingRefreshContext(kind string) []byte {
 }
 
 func (o *IncomingOAuth) startIncomingRefresh(ctx context.Context, tx *sql.Tx, owner string, record incomingCodeRecord, grantID string, expires int64) (string, error) {
-	kind := incomingOAuthRecordKind(record.CIMDGeneration, oauthRefreshKind, oauthCIMDRefreshKind)
+	kind := oauthFlowKind(record.CIMDGeneration, record.AutoGeneration, oauthRefreshKind, oauthCIMDRefreshKind, oauthAutoRefreshKind)
 	id := incomingRefreshID(kind, grantID)
 	if _, err := tx.ExecContext(ctx, "INSERT INTO bridge_tickets (digest,kind,owner,expires) VALUES ($1,$2,$3,$4)",
 		id, kind, owner, expires); err != nil {
@@ -94,8 +99,8 @@ func (o *IncomingOAuth) startIncomingRefresh(ctx context.Context, tx *sql.Tx, ow
 		ClientID: record.ClientID, RedirectURI: record.RedirectURI, Resource: record.Resource,
 		LinkID: record.LinkID, Generation: 1, ExpiresAt: expires,
 	}
-	if kind == oauthCIMDRefreshKind {
-		family.CIMDGeneration, family.CIMDIssuer = record.CIMDGeneration, o.origin
+	if kind != oauthRefreshKind {
+		family.CIMDGeneration, family.AutoGeneration, family.CIMDIssuer = record.CIMDGeneration, record.AutoGeneration, o.origin
 	}
 	if err := o.core.store(ctx, tx, owner, kind, id, "", family); err != nil {
 		return "", err
@@ -115,7 +120,7 @@ func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (In
 	}
 	id := incomingRefreshID(kind, claims.GrantID)
 	var result IncomingOAuthTokens
-	err = o.core.write(ctx, func(tx *sql.Tx) error {
+	err = o.writeOAuth(ctx, func(tx *sql.Tx, step *autoOAuthStep) error {
 		// SQLite acquires its write lock here. PostgreSQL serializes operations
 		// on this owner, including code redemption and account state changes.
 		var blocked bool
@@ -133,15 +138,18 @@ func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (In
 		if err != nil {
 			return err
 		}
+		automatic := kind == oauthAutoRefreshKind
 		if family.ClientID != q.ClientID || family.Resource != q.Resource || claims.Generation > family.Generation ||
-			kind != incomingOAuthRecordKind(family.CIMDGeneration, oauthRefreshKind, oauthCIMDRefreshKind) ||
-			kind == oauthCIMDRefreshKind && family.CIMDIssuer != o.origin ||
+			kind != oauthFlowKind(family.CIMDGeneration, family.AutoGeneration, oauthRefreshKind, oauthCIMDRefreshKind, oauthAutoRefreshKind) ||
+			kind != oauthRefreshKind && family.CIMDIssuer != o.origin ||
 			kind == oauthRefreshKind && family.CIMDIssuer != "" {
 			return ErrDenied
 		}
 		request := IncomingOAuthRequest{ClientID: q.ClientID, RedirectURI: family.RedirectURI, CIMDGeneration: family.CIMDGeneration}
-		if _, pin, err := o.boundClient(ctx, tx, request, false); err != nil || kind == oauthCIMDRefreshKind && !pin.Refresh {
-			return ErrDenied
+		if !automatic {
+			if _, pin, err := o.boundClient(ctx, tx, request, false); err != nil || kind == oauthCIMDRefreshKind && !pin.Refresh {
+				return ErrDenied
+			}
 		}
 		route, linked := strings.CutPrefix(q.Resource, o.origin+"/mcp/")
 		if family.LinkID == "" && q.Resource != o.origin+"/mcp" ||
@@ -156,10 +164,13 @@ func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (In
 			return err
 		}
 		if grant.Kind != "oauth" || grant.ID != claims.GrantID || grant.LinkID != family.LinkID ||
-			family.ExpiresAt <= time.Now().Unix() {
+			family.ExpiresAt <= time.Now().Unix() ||
+			automatic && !grant.AutoCIMD.matches(o.origin, family.ClientID, family.AutoGeneration) ||
+			!automatic && grant.AutoCIMD != nil {
 			return ErrDenied
 		}
-		if claims.Generation < family.Generation {
+		replay := claims.Generation < family.Generation
+		if replay && !automatic {
 			if kind == oauthCIMDRefreshKind {
 				if _, pin, err := o.boundClient(ctx, tx, request, true); err != nil || !pin.Refresh || family.ExpiresAt <= time.Now().Unix() {
 					return ErrDenied
@@ -167,10 +178,10 @@ func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (In
 			}
 			return remove(ctx, tx, claims.Owner, "grant", claims.GrantID)
 		}
-		if blocked || grant.Disabled || family.Generation == ^uint64(0) {
+		if !replay && (blocked || grant.Disabled || family.Generation == ^uint64(0)) {
 			return ErrDenied
 		}
-		if linked {
+		if linked && !replay {
 			link, err := o.core.lockGrant(ctx, tx, claims.Owner, grant.LinkID)
 			if errors.Is(err, ErrNotFound) {
 				return ErrDenied
@@ -182,27 +193,42 @@ func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (In
 				return ErrDenied
 			}
 		}
-		if err := o.pruneExpired(ctx, tx, claims.Owner); err != nil {
-			return err
+		if !automatic {
+			if err := o.pruneExpired(ctx, tx, claims.Owner); err != nil {
+				return err
+			}
 		}
 		// Keep cleanup from deleting the family between validation and update.
-		var confirmed string
-		err = tx.QueryRowContext(ctx, `
-			UPDATE bridge_tickets SET expires=expires
-			WHERE owner=$1 AND kind=$2 AND digest=$3 AND expires>$4 RETURNING digest`,
-			claims.Owner, kind, id, time.Now().Unix()).Scan(&confirmed)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrDenied
-		}
+		ticketExpires, err := lockOAuthFlowExpiry(ctx, tx, claims.Owner, kind, id)
 		if err != nil {
 			return err
 		}
+		if automatic {
+			if err := o.bindAutoOAuth(ctx, tx, step, claims.Owner, family.ClientID, family.RedirectURI, family.AutoGeneration, min(ticketExpires, family.ExpiresAt), replay); err != nil {
+				return err
+			}
+		}
 		now := time.Now()
-		if family.ExpiresAt <= now.Unix() {
+		if min(ticketExpires, family.ExpiresAt) <= now.Unix() {
 			return ErrDenied
 		}
 		expires := min(family.ExpiresAt, now.Add(oauthAccessTTL).Unix())
 		var binding *incomingAccessCIMD
+		if automatic {
+			if replay {
+				return remove(ctx, tx, claims.Owner, "grant", claims.GrantID)
+			}
+			if !step.observation.Profile.Refresh {
+				return ErrDenied
+			}
+			if err := retainAutoCIMD(ctx, tx, step.observation, now, time.Unix(family.ExpiresAt, 0)); err != nil {
+				return err
+			}
+			if err := o.pruneExpired(ctx, tx, claims.Owner); err != nil {
+				return err
+			}
+			binding = &incomingAccessCIMD{ClientID: family.ClientID, RedirectURI: family.RedirectURI, Generation: family.AutoGeneration, Automatic: true}
+		}
 		if kind == oauthCIMDRefreshKind {
 			_, pin, err := o.boundClient(ctx, tx, request, true)
 			expires = min(expires, pin.ExpiresAt.Unix())
@@ -210,6 +236,9 @@ func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (In
 				return ErrDenied
 			}
 			binding = &incomingAccessCIMD{ClientID: family.ClientID, RedirectURI: family.RedirectURI, Generation: family.CIMDGeneration}
+		}
+		if automatic && min(expires, ticketExpires) <= time.Now().Unix() {
+			return ErrDenied
 		}
 		family.Generation++
 		claims.Generation = family.Generation

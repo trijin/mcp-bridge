@@ -31,9 +31,10 @@ type IncomingOAuthClient struct {
 
 // IncomingOAuth binds consent and codes to a configured public origin and client catalog.
 type IncomingOAuth struct {
-	core    *Core
-	origin  string
-	clients map[string]IncomingOAuthClient
+	core       *Core
+	origin     string
+	clients    map[string]IncomingOAuthClient
+	autoLoader IncomingAutoCIMDLoader
 }
 
 func (o *IncomingOAuth) Origin() string { return o.origin }
@@ -177,9 +178,11 @@ type IncomingOAuthDecision struct {
 }
 
 type incomingConsentRecord struct {
-	Request       IncomingOAuthRequest
-	LinkID        string
-	SessionDigest string
+	Request        IncomingOAuthRequest
+	LinkID         string
+	SessionDigest  string
+	AutoGeneration string `json:",omitempty"`
+	AutoClientName string `json:",omitempty"`
 }
 
 // The owner and expiration are in the record/ticket envelope. T007b uses them with
@@ -191,6 +194,7 @@ type incomingCodeRecord struct {
 	AccessDigest                               string  `json:",omitempty"`
 	GrantID                                    string  `json:",omitempty"`
 	CIMDGeneration                             string  `json:",omitempty"`
+	AutoGeneration                             string  `json:",omitempty"`
 }
 
 func (o *IncomingOAuth) requestClient(q IncomingOAuthRequest) (IncomingOAuthClient, error) {
@@ -237,11 +241,15 @@ func (o *IncomingOAuth) BeginConsent(ctx context.Context, session string, q Inco
 	if _, _, err := o.boundClient(ctx, o.core.db, q, false); err != nil {
 		return "", err
 	}
+	return o.startConsent(ctx, session, q, false)
+}
+
+func (o *IncomingOAuth) startConsent(ctx context.Context, session string, q IncomingOAuthRequest, automatic bool) (string, error) {
 	common := o.origin + "/mcp"
 	link, linked := strings.CutPrefix(q.Resource, common+"/")
 	token := random()
-	err := o.core.write(ctx, func(tx *sql.Tx) error {
-		owner, err := lockOAuthSession(ctx, tx, session)
+	err := o.writeOAuth(ctx, func(tx *sql.Tx, step *autoOAuthStep) error {
+		owner, sessionExpires, err := lockOAuthSession(ctx, tx, session)
 		if err != nil {
 			return err
 		}
@@ -254,7 +262,34 @@ func (o *IncomingOAuth) BeginConsent(ctx context.Context, session string, q Inco
 			if linkOwner != owner || g.Kind != "link" || !g.Protected || q.Resource != common+"/"+g.Secret {
 				return ErrDenied
 			}
+			if automatic {
+				live, err := o.core.lockGrant(ctx, tx, owner, g.ID)
+				if errors.Is(err, ErrNotFound) {
+					return ErrDenied
+				}
+				if err != nil {
+					return err
+				}
+				if !incomingOAuthLinkMatches(live, g.ID, link) {
+					return ErrDenied
+				}
+			}
 			record.LinkID = g.ID
+		}
+		if automatic {
+			if err := o.bindAutoOAuth(ctx, tx, step, owner, q.ClientID, q.RedirectURI, "", sessionExpires, false); err != nil {
+				return err
+			}
+			record.AutoGeneration, record.AutoClientName = step.observation.Generation, step.observation.Profile.ClientName
+			now := time.Now()
+			expires := now.Add(oauthConsentTTL).Unix()
+			if err := retainAutoCIMD(ctx, tx, step.observation, now, time.Unix(expires, 0)); err != nil {
+				return err
+			}
+			if err := o.pruneExpired(ctx, tx, owner); err != nil {
+				return err
+			}
+			return o.saveFlowRecordUntil(ctx, tx, owner, oauthAutoConsentKind, token, expires, record)
 		}
 		if err := o.pruneExpired(ctx, tx, owner); err != nil {
 			return err
@@ -279,7 +314,7 @@ func (o *IncomingOAuth) Consent(ctx context.Context, session, token string) (Inc
 	}
 	return IncomingOAuthConsent{
 		ClientID: client.ID, ClientName: client.Name, RedirectURI: record.Request.RedirectURI,
-		Resource: record.Request.Resource, LinkID: record.LinkID, CIMD: record.Request.CIMDGeneration != "",
+		Resource: record.Request.Resource, LinkID: record.LinkID, CIMD: record.Request.CIMDGeneration != "" || record.AutoGeneration != "",
 	}, nil
 }
 
@@ -292,8 +327,8 @@ func (o *IncomingOAuth) pendingConsent(ctx context.Context, db executor, session
 		JOIN bridge_tickets t ON t.digest=r.id AND t.kind=r.kind AND t.owner=r.owner
 		JOIN bridge_tickets s ON s.owner=r.owner AND s.kind='session'
 		JOIN bridge_accounts a ON a.id=r.owner AND a.blocked=FALSE
-		WHERE s.digest=$1 AND r.kind IN ($2,$5) AND r.id=$3 AND t.expires>$4 AND s.expires>$4`,
-		sessionID, oauthConsentKind, id, time.Now().Unix(), oauthCIMDConsentKind).Scan(&owner, &raw, &kind)
+		WHERE s.digest=$1 AND r.kind IN ($2,$5,$6) AND r.id=$3 AND t.expires>$4 AND s.expires>$4`,
+		sessionID, oauthConsentKind, id, time.Now().Unix(), oauthCIMDConsentKind, oauthAutoConsentKind).Scan(&owner, &raw, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrDenied
 	}
@@ -310,8 +345,21 @@ func (o *IncomingOAuth) pendingConsent(ctx context.Context, db executor, session
 		(record.LinkID != "" && !strings.HasPrefix(record.Request.Resource, common+"/")) {
 		return incomingConsentRecord{}, IncomingOAuthClient{}, ErrDenied
 	}
-	if kind != incomingOAuthRecordKind(record.Request.CIMDGeneration, oauthConsentKind, oauthCIMDConsentKind) {
+	if kind != oauthFlowKind(record.Request.CIMDGeneration, record.AutoGeneration, oauthConsentKind, oauthCIMDConsentKind, oauthAutoConsentKind) {
 		return incomingConsentRecord{}, IncomingOAuthClient{}, ErrDenied
+	}
+	if kind == oauthAutoConsentKind {
+		if o.autoLoader == nil || o.HasStaticClient(record.Request.ClientID) {
+			return incomingConsentRecord{}, IncomingOAuthClient{}, ErrDenied
+		}
+		active, err := autoCIMDGenerationActive(ctx, db, o.origin, record.Request.ClientID, record.AutoGeneration)
+		if err != nil {
+			return incomingConsentRecord{}, IncomingOAuthClient{}, err
+		}
+		if !active {
+			return incomingConsentRecord{}, IncomingOAuthClient{}, ErrIncomingOAuthClient
+		}
+		return record, IncomingOAuthClient{ID: record.Request.ClientID, Name: record.AutoClientName}, nil
 	}
 	client, _, err := o.boundClient(ctx, db, record.Request, false)
 	return record, client, err
@@ -333,9 +381,11 @@ func (o *IncomingOAuth) ApproveConsentFromGrant(ctx context.Context, session, to
 }
 
 func (o *IncomingOAuth) decideConsent(ctx context.Context, session, token string, approve bool, policy *Policy, sourceID string) (IncomingOAuthDecision, error) {
+	callerPolicy := policy
 	var result IncomingOAuthDecision
-	err := o.core.write(ctx, func(tx *sql.Tx) error {
-		owner, err := lockOAuthSession(ctx, tx, session)
+	err := o.writeOAuth(ctx, func(tx *sql.Tx, step *autoOAuthStep) error {
+		policy := callerPolicy
+		owner, sessionExpires, err := lockOAuthSession(ctx, tx, session)
 		if err != nil {
 			return err
 		}
@@ -355,21 +405,39 @@ func (o *IncomingOAuth) decideConsent(ctx context.Context, session, token string
 				}
 				policy = &snapshot
 			}
-			if record.LinkID != "" {
-				link, err := read[Grant](ctx, o.core, tx, owner, "grant", record.LinkID)
-				if errors.Is(err, ErrNotFound) {
-					return ErrDenied
-				}
-				if err != nil {
-					return err
-				}
-				if link.Kind != "link" || !link.Protected || link.Disabled || q.Resource != o.origin+"/mcp/"+link.Secret {
-					return ErrDenied
-				}
+		}
+		if record.LinkID != "" && (approve || record.AutoGeneration != "") {
+			var link Grant
+			var err error
+			if record.AutoGeneration != "" {
+				link, err = o.core.lockGrant(ctx, tx, owner, record.LinkID)
+			} else {
+				link, err = read[Grant](ctx, o.core, tx, owner, "grant", record.LinkID)
+			}
+			if errors.Is(err, ErrNotFound) {
+				return ErrDenied
+			}
+			if err != nil {
+				return err
+			}
+			if link.Kind != "link" || !link.Protected || link.Disabled || q.Resource != o.origin+"/mcp/"+link.Secret {
+				return ErrDenied
 			}
 		}
 		id := digest(token)
-		kind := incomingOAuthRecordKind(q.CIMDGeneration, oauthConsentKind, oauthCIMDConsentKind)
+		kind := oauthFlowKind(q.CIMDGeneration, record.AutoGeneration, oauthConsentKind, oauthCIMDConsentKind, oauthAutoConsentKind)
+		if kind == oauthAutoConsentKind {
+			consentExpires, err := lockOAuthFlowExpiry(ctx, tx, owner, kind, id)
+			if err != nil {
+				return err
+			}
+			if err := o.bindAutoOAuth(ctx, tx, step, owner, q.ClientID, q.RedirectURI, record.AutoGeneration, min(sessionExpires, consentExpires), false); err != nil {
+				return err
+			}
+			if err := checkAutoCIMDObservation(ctx, tx, step.observation, time.Now()); err != nil {
+				return err
+			}
+		}
 		err = tx.QueryRowContext(ctx, `
 			DELETE FROM bridge_tickets WHERE digest=$1 AND kind=$2 AND owner=$3 AND expires>$4
 			RETURNING digest`, id, kind, owner, time.Now().Unix()).Scan(&id)
@@ -382,19 +450,29 @@ func (o *IncomingOAuth) decideConsent(ctx context.Context, session, token string
 		if err := remove(ctx, tx, owner, kind, id); err != nil {
 			return err
 		}
-		if _, _, err := o.boundClient(ctx, tx, q, true); err != nil {
-			return err
+		if kind != oauthAutoConsentKind {
+			if _, _, err := o.boundClient(ctx, tx, q, true); err != nil {
+				return err
+			}
 		}
 		result = IncomingOAuthDecision{RedirectURI: q.RedirectURI, State: q.State}
 		if !approve {
 			return nil
 		}
 		result.Code = random()
-		codeKind := incomingOAuthRecordKind(q.CIMDGeneration, oauthCodeKind, oauthCIMDCodeKind)
-		return o.saveFlowRecord(ctx, tx, owner, codeKind, result.Code, oauthCodeTTL, incomingCodeRecord{
+		codeKind := oauthFlowKind(q.CIMDGeneration, record.AutoGeneration, oauthCodeKind, oauthCIMDCodeKind, oauthAutoCodeKind)
+		code := incomingCodeRecord{
 			ClientID: q.ClientID, RedirectURI: q.RedirectURI, Resource: q.Resource, Challenge: q.Challenge,
-			LinkID: record.LinkID, Policy: policy, CIMDGeneration: q.CIMDGeneration,
-		})
+			LinkID: record.LinkID, Policy: policy, CIMDGeneration: q.CIMDGeneration, AutoGeneration: record.AutoGeneration,
+		}
+		now := time.Now()
+		expires := now.Add(oauthCodeTTL).Unix()
+		if codeKind == oauthAutoCodeKind {
+			if err := retainAutoCIMD(ctx, tx, step.observation, now, time.Unix(expires, 0)); err != nil {
+				return err
+			}
+		}
+		return o.saveFlowRecordUntil(ctx, tx, owner, codeKind, result.Code, expires, code)
 	})
 	if err != nil {
 		return IncomingOAuthDecision{}, err
@@ -402,25 +480,39 @@ func (o *IncomingOAuth) decideConsent(ctx context.Context, session, token string
 	return result, nil
 }
 
-// The write locks the live session ticket until commit, serializing with Logout
-// even when it uses a different database connection.
-func lockOAuthSession(ctx context.Context, tx *sql.Tx, session string) (string, error) {
+// Lock the account before any session or expired flow ticket, like token and
+// refresh operations. Lock the session separately to serialize with Logout.
+func lockOAuthSession(ctx context.Context, tx *sql.Tx, session string) (string, int64, error) {
 	var owner string
-	err := tx.QueryRowContext(ctx, `
-		UPDATE bridge_tickets SET expires=expires
-		WHERE digest=$1 AND kind='session' AND expires>$2
-		AND EXISTS (SELECT 1 FROM bridge_accounts a WHERE a.id=bridge_tickets.owner AND a.blocked=FALSE)
-		RETURNING owner`, digest(session), time.Now().Unix()).Scan(&owner)
+	id := digest(session)
+	err := tx.QueryRowContext(ctx, `UPDATE bridge_accounts SET blocked=blocked WHERE blocked=FALSE AND id=(
+		SELECT owner FROM bridge_tickets WHERE digest=$1 AND kind='session' AND expires>$2
+	) RETURNING id`, id, time.Now().Unix()).Scan(&owner)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrDenied
+		return "", 0, ErrDenied
 	}
-	return owner, err
+	if err != nil {
+		return "", 0, err
+	}
+	var expires int64
+	err = tx.QueryRowContext(ctx, `
+		UPDATE bridge_tickets SET expires=expires
+		WHERE digest=$1 AND kind='session' AND expires>$2 AND owner=$3
+		RETURNING expires`, id, time.Now().Unix(), owner).Scan(&expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, ErrDenied
+	}
+	return owner, expires, err
 }
 
 func (o *IncomingOAuth) saveFlowRecord(ctx context.Context, tx *sql.Tx, owner, kind, token string, ttl time.Duration, value any) error {
+	return o.saveFlowRecordUntil(ctx, tx, owner, kind, token, time.Now().Add(ttl).Unix(), value)
+}
+
+func (o *IncomingOAuth) saveFlowRecordUntil(ctx context.Context, tx *sql.Tx, owner, kind, token string, expires int64, value any) error {
 	id := digest(token)
 	_, err := tx.ExecContext(ctx, "INSERT INTO bridge_tickets (digest,kind,owner,expires) VALUES ($1,$2,$3,$4)",
-		id, kind, owner, time.Now().Add(ttl).Unix())
+		id, kind, owner, expires)
 	if err != nil {
 		return err
 	}
@@ -432,11 +524,12 @@ func (o *IncomingOAuth) saveFlowRecord(ctx context.Context, tx *sql.Tx, owner, k
 func (o *IncomingOAuth) pruneExpired(ctx context.Context, tx *sql.Tx, owner string) error {
 	now := time.Now().Unix()
 	rows, err := tx.QueryContext(ctx, `
-		DELETE FROM bridge_tickets WHERE owner=$1 AND kind IN ($2,$3,$4,$5,$7,$8,$9,$10) AND expires<=$6 AND digest IN (
-			SELECT digest FROM bridge_tickets WHERE owner=$1 AND kind IN ($2,$3,$4,$5,$7,$8,$9,$10) AND expires<=$6
+		DELETE FROM bridge_tickets WHERE owner=$1 AND expires<=$2 AND digest IN (
+			SELECT digest FROM bridge_tickets WHERE owner=$1 AND kind IN ($3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) AND expires<=$2
 			ORDER BY expires,digest LIMIT 32
-		) RETURNING digest,kind`, owner, oauthConsentKind, oauthCodeKind, oauthAccessKind, oauthRefreshKind, now,
-		oauthCIMDConsentKind, oauthCIMDCodeKind, oauthCIMDAccessKind, oauthCIMDRefreshKind)
+		) RETURNING digest,kind`, owner, now, oauthConsentKind, oauthCodeKind, oauthAccessKind, oauthRefreshKind,
+		oauthCIMDConsentKind, oauthCIMDCodeKind, oauthCIMDAccessKind, oauthCIMDRefreshKind,
+		oauthAutoConsentKind, oauthAutoCodeKind, oauthAutoAccessKind, oauthAutoRefreshKind)
 	if err != nil {
 		return err
 	}
