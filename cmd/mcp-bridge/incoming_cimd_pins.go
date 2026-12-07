@@ -236,9 +236,19 @@ func (o incomingCIMDOperator) ErrorMessage(err error) string {
 var errCIMDFreshness = errors.New("документ CIMD не содержит пригодного срока закрепления")
 
 func incomingCIMDExpiry(response incomingCIMDHTTPMetadata) (time.Time, error) {
+	return response.expiry(core.IncomingCIMDMaxAge, core.IncomingCIMDMaxAge)
+}
+
+// automaticFreshUntil is zero when the document is usable only for the
+// current operation. A zero value never authorizes reuse of a snapshot.
+func (response incomingCIMDHTTPMetadata) automaticFreshUntil() time.Time {
+	expires, _ := response.expiry(time.Hour, time.Minute)
+	return expires
+}
+
+func (response incomingCIMDHTTPMetadata) expiry(maxAge, defaultAge time.Duration) (time.Time, error) {
 	var zero time.Time
-	maxAge := core.IncomingCIMDMaxAge
-	lifetime := maxAge
+	lifetime := defaultAge
 	var hasMaxAge bool
 	for _, line := range response.header.Values("Cache-Control") {
 		// This is a fixed profile, not a general Cache-Control parser. Reject
@@ -259,11 +269,11 @@ func incomingCIMDExpiry(response incomingCIMDHTTPMetadata) (time.Time, error) {
 			case "no-store", "no-cache":
 				return zero, errCIMDFreshness
 			case "max-age":
-				d, valid := incomingCIMDSeconds(value)
+				d, valid := incomingCIMDSeconds(value, maxAge)
 				if hasMaxAge || !hasValue || !valid {
 					return zero, errCIMDFreshness
 				}
-				hasMaxAge, lifetime = true, min(maxAge, d)
+				hasMaxAge, lifetime = true, d
 			}
 		}
 	}
@@ -286,7 +296,7 @@ func incomingCIMDExpiry(response incomingCIMDHTTPMetadata) (time.Time, error) {
 	var age time.Duration
 	if values := response.header.Values("Age"); len(values) != 0 {
 		var valid bool
-		age, valid = incomingCIMDSeconds(values[0])
+		age, valid = incomingCIMDSeconds(values[0], maxAge)
 		if len(values) != 1 || !valid {
 			return zero, errCIMDFreshness
 		}
@@ -308,7 +318,7 @@ func incomingCIMDCacheToken(value string) bool {
 	})
 }
 
-func incomingCIMDSeconds(value string) (time.Duration, bool) {
+func incomingCIMDSeconds(value string, maxAge time.Duration) (time.Duration, bool) {
 	if value == "" || strings.ContainsFunc(value, func(r rune) bool { return r < '0' || r > '9' }) {
 		return 0, false
 	}
@@ -316,6 +326,6 @@ func incomingCIMDSeconds(value string) (time.Duration, bool) {
 	if err != nil {
 		return 0, false
 	}
-	bound := uint64(core.IncomingCIMDMaxAge / time.Second)
+	bound := uint64(maxAge / time.Second)
 	return time.Duration(min(seconds, bound)) * time.Second, true
 }

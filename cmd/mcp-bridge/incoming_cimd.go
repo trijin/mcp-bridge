@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"mcp-bridge/internal/core"
+	"mcp-bridge/internal/gateway"
 )
 
 const incomingCIMDMaxBody = 5000
@@ -57,34 +58,128 @@ type incomingCIMDHTTPMetadata struct {
 	started, received time.Time
 }
 
+type incomingCIMDFailureKind uint8
+
+const (
+	incomingCIMDTemporary incomingCIMDFailureKind = iota + 1
+	incomingCIMDNetworkDenied
+	incomingCIMDUnexpectedStatus
+	incomingCIMDInvalidDocument
+	incomingCIMDChangedAuthority
+	incomingCIMDUnsupportedProfile
+	incomingCIMDInvalidID
+)
+
+type incomingCIMDFailure struct {
+	kind incomingCIMDFailureKind
+	err  error
+}
+
+type incomingCIMDDirectTransport struct {
+	http.RoundTripper
+}
+
+func (t incomingCIMDDirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if err != nil || resp == nil || resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return resp, err
+	}
+	// http.Client parses Location before calling CheckRedirect. Suppress it
+	// so all redirects are classified from the status, even with a bad URL.
+	direct := *resp
+	direct.Header = resp.Header.Clone()
+	direct.Header.Del("Location")
+	return &direct, nil
+}
+
 func fetchIncomingCIMD(ctx context.Context, client *http.Client, id string, redirects []string) (incomingCIMDResult, incomingCIMDHTTPMetadata, error) {
+	if err := validateIncomingCIMDArgs(append([]string{id}, redirects...)); err != nil {
+		return incomingCIMDResult{}, incomingCIMDHTTPMetadata{}, err
+	}
+	doc, response, failure := loadIncomingCIMD(ctx, client, id)
+	if failure != nil && failure.kind != incomingCIMDUnsupportedProfile {
+		return incomingCIMDResult{}, response, failure.err
+	}
+	// A manual recheck can verify the loss of callback or refresh authority
+	// even if a document also advertises an unsupported profile.
+	for _, redirect := range redirects {
+		if !doc.allowsCallback(redirect) {
+			return incomingCIMDResult{}, response, errCIMDAuthorityChanged
+		}
+	}
+	doc.RedirectURIs = redirects
+	if failure != nil {
+		return doc, response, failure.err
+	}
+	return doc, response, nil
+}
+
+func loadIncomingCIMD(ctx context.Context, client *http.Client, id string) (incomingCIMDResult, incomingCIMDHTTPMetadata, *incomingCIMDFailure) {
 	var zero incomingCIMDResult
 	var response incomingCIMDHTTPMetadata
+	if !validIncomingCIMDURL(id) {
+		return zero, response, &incomingCIMDFailure{incomingCIMDInvalidID, errCIMDDocument}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, id, nil)
 	if err != nil {
-		return zero, response, errCIMDDocument
+		return zero, response, &incomingCIMDFailure{incomingCIMDInvalidID, errCIMDDocument}
 	}
 	req.Header.Set("Accept", "application/json")
+	direct := *client
+	transport := direct.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	direct.Transport = incomingCIMDDirectTransport{transport}
 	response.started = time.Now()
-	resp, err := client.Do(req)
+	resp, err := direct.Do(req)
 	response.received = time.Now()
 	if err != nil {
-		return zero, response, errCIMDFetch
+		// The transport detaches dials from request cancellation to allow
+		// reuse. CIMD disables keep-alive, so discard abandoned dials too.
+		client.CloseIdleConnections()
+		kind := incomingCIMDTemporary
+		if errors.Is(err, gateway.ErrNetworkPolicyDenied) {
+			kind = incomingCIMDNetworkDenied
+		}
+		return zero, response, &incomingCIMDFailure{kind, errCIMDFetch}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		kind := incomingCIMDUnexpectedStatus
+		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode >= 500 && resp.StatusCode < 600 {
+			kind = incomingCIMDTemporary
+		}
+		return zero, response, &incomingCIMDFailure{kind, errCIMDDocument}
+	}
 	contentType, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || resp.StatusCode != http.StatusOK || len(resp.Header.Values("Content-Type")) != 1 ||
+	if err != nil || len(resp.Header.Values("Content-Type")) != 1 ||
 		contentType != "application/json" || (params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) ||
 		len(resp.Header.Values("Content-Encoding")) != 0 || resp.ContentLength > incomingCIMDMaxBody {
-		return zero, response, errCIMDDocument
+		return zero, response, &incomingCIMDFailure{incomingCIMDInvalidDocument, errCIMDDocument}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, incomingCIMDMaxBody+1))
-	if err != nil || len(body) > incomingCIMDMaxBody || !utf8.Valid(body) {
-		return zero, response, errCIMDDocument
+	if err != nil {
+		return zero, response, &incomingCIMDFailure{incomingCIMDTemporary, errCIMDDocument}
+	}
+	if len(body) > incomingCIMDMaxBody || !utf8.Valid(body) {
+		return zero, response, &incomingCIMDFailure{incomingCIMDInvalidDocument, errCIMDDocument}
 	}
 	response.header = resp.Header
-	doc, err := parseIncomingCIMD(body, id, redirects)
-	return doc, response, err
+	doc, err := parseIncomingCIMD(body, id)
+	switch err {
+	case nil:
+		return doc, response, nil
+	case errCIMDAuthorityChanged:
+		return zero, response, &incomingCIMDFailure{incomingCIMDChangedAuthority, err}
+	case errCIMDProfile:
+		// The partial projection is for manual recheck only. A non-nil
+		// failure always makes the response ineligible for automatic reuse.
+		return doc, response, &incomingCIMDFailure{incomingCIMDUnsupportedProfile, err}
+	default:
+		return zero, response, &incomingCIMDFailure{incomingCIMDInvalidDocument, err}
+	}
 }
 
 func validIncomingCIMDURL(value string) bool {
@@ -121,7 +216,11 @@ type incomingCIMDResult struct {
 	Refresh      bool     `json:"refresh_token_supported"`
 }
 
-func parseIncomingCIMD(body []byte, id string, redirects []string) (incomingCIMDResult, error) {
+func (doc incomingCIMDResult) allowsCallback(redirect string) bool {
+	return validIncomingCIMDRedirect(redirect) && slices.Contains(doc.RedirectURIs, redirect)
+}
+
+func parseIncomingCIMD(body []byte, id string) (incomingCIMDResult, error) {
 	var zero incomingCIMDResult
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
@@ -160,16 +259,10 @@ func parseIncomingCIMD(body []byte, id string, redirects []string) (incomingCIMD
 	if methods == nil && method != "" {
 		methods = []string{method}
 	}
-	if doc.ClientID != id || !slices.Contains(responses, "code") || !slices.Contains(grants, "authorization_code") ||
+	if doc.ClientID != id || len(doc.RedirectURIs) == 0 || !slices.Contains(responses, "code") || !slices.Contains(grants, "authorization_code") ||
 		!slices.Contains(methods, "none") {
 		return zero, errCIMDAuthorityChanged
 	}
-	for _, redirect := range redirects {
-		if !slices.Contains(doc.RedirectURIs, redirect) {
-			return zero, errCIMDAuthorityChanged
-		}
-	}
-	doc.RedirectURIs = redirects
 	doc.Refresh = slices.Contains(grants, "refresh_token")
 	// Only the public intersection is installed. Ignore the known asymmetric
 	// alternatives and never use their key metadata to authenticate the client.

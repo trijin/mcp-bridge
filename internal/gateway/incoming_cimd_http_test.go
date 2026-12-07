@@ -50,7 +50,7 @@ func TestIncomingCIMDDialChecksTCPPeer(t *testing.T) {
 				if err != nil || conn != actual || actual.closed {
 					t.Fatal("checked peer was not accepted", err)
 				}
-			} else if err == nil || conn != nil || !actual.closed {
+			} else if !errors.Is(err, ErrNetworkPolicyDenied) || conn != nil || !actual.closed {
 				t.Fatal("mismatched peer was not closed", err)
 			}
 		})

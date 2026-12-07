@@ -180,7 +180,7 @@ func TestIncomingCIMDPublicIntersection(t *testing.T) {
 			if body == document {
 				t.Fatal("fixture replacement missed")
 			}
-			doc, err := parseIncomingCIMD([]byte(body), id, []string{callback})
+			doc, err := parseIncomingCIMD([]byte(body), id)
 			if !errors.Is(err, tt.wantErr) || (tt.wantErr == nil && !doc.Refresh) {
 				t.Fatal("unexpected projection", doc, err)
 			}

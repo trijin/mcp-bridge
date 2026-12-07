@@ -2,7 +2,7 @@ package gateway
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,7 +14,7 @@ const (
 	incomingCIMDTimeout      = 5 * time.Second
 )
 
-// NewIncomingCIMDHTTPClient is for an operator's isolated metadata preflight.
+// NewIncomingCIMDHTTPClient retrieves public client metadata in isolation.
 // The zero NetworkPolicy deliberately excludes instance and account exceptions.
 func NewIncomingCIMDHTTPClient() *http.Client {
 	client := &http.Client{
@@ -57,6 +57,6 @@ func incomingCIMDDialContext(lookup func(context.Context, string, string) ([]net
 			}
 		}
 		conn.Close()
-		return nil, errors.New("адрес соединения не совпадает с проверенным адресом CIMD")
+		return nil, fmt.Errorf("адрес соединения не совпадает с проверенным адресом CIMD: %w", ErrNetworkPolicyDenied)
 	})
 }
