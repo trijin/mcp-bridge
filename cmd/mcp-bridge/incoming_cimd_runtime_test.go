@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"html"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -90,10 +91,12 @@ func testAppIncomingCIMDAccess(t *testing.T, driver string) {
 	if _, err := newCoreBackend(cfg, db); err == nil {
 		t.Fatal("startup accepted an active static/CIMD ID collision")
 	}
+	cfg.IncomingOAuthClients = nil
 	var meta struct {
-		Issuer string   `json:"issuer"`
-		Grants []string `json:"grant_types_supported"`
-		CIMD   bool     `json:"client_id_metadata_document_supported"`
+		Issuer  string   `json:"issuer"`
+		Grants  []string `json:"grant_types_supported"`
+		Methods []string `json:"token_endpoint_auth_methods_supported"`
+		CIMD    bool     `json:"client_id_metadata_document_supported"`
 	}
 	if err := json.Unmarshal([]byte(browser.get(asMetadata)), &meta); err != nil ||
 		meta.Issuer != base || !meta.CIMD || !slices.Equal(meta.Grants, []string{"authorization_code"}) {
@@ -207,11 +210,38 @@ func testAppIncomingCIMDAccess(t *testing.T, driver string) {
 		t.Fatal("revoked pin still authorized bearer", err)
 	}
 	browser.request(http.MethodGet, asMetadata, nil, http.StatusNotFound)
-	approvedRefresh = true
-	approve()
+	document := chatGPTShapeCIMDDocument(id, oauthFixtureRedirect)
+	requests := 0
+	metadataClient := &http.Client{Transport: incomingCIMDTransport(func(r *http.Request) (*http.Response, error) {
+		requests++
+		if r.URL.String() != id || r.Method != http.MethodGet {
+			t.Fatal("unexpected metadata request")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{
+			"Content-Type": {"application/json"}, "Cache-Control": {"max-age=300"},
+		}, Body: io.NopCloser(strings.NewReader(document))}, nil
+	})}
+	runPin := func(command string, args ...string) error {
+		t.Helper()
+		return runIncomingCIMDPinCommand(ctx, db, cfg, metadataClient, io.Discard, command, args)
+	}
+	if err := runPin("cimd-approve", id, oauthFixtureRedirect); err != nil {
+		t.Fatal(err)
+	}
+	pinned := observe().Pin
+	if err := runPin("cimd-recheck", id); err != nil {
+		t.Fatal(err)
+	}
+	renewed := observe().Pin
+	if requests != 2 || !renewed.Refresh || renewed.Generation != pinned.Generation ||
+		!slices.Equal(renewed.RedirectURIs, []string{oauthFixtureRedirect}) || !renewed.ExpiresAt.After(pinned.ExpiresAt) ||
+		time.Until(renewed.ExpiresAt) > 5*time.Minute {
+		t.Fatal("unexpected renewed public pin")
+	}
 	if err := json.Unmarshal([]byte(browser.get(asMetadata)), &meta); err != nil ||
-		!meta.CIMD || !slices.Equal(meta.Grants, []string{"authorization_code", "refresh_token"}) {
-		t.Fatal("approved refresh was not advertised", err)
+		!meta.CIMD || !slices.Equal(meta.Grants, []string{"authorization_code", "refresh_token"}) ||
+		!slices.Equal(meta.Methods, []string{"none"}) {
+		t.Fatal("unexpected advertised public profile", err)
 	}
 	pair := oauthAppTokenRequest(browser, exchange(code()), "")
 	refresh := func(resource, token string) url.Values {
@@ -219,7 +249,7 @@ func testAppIncomingCIMDAccess(t *testing.T, driver string) {
 	}
 	oauthAppTokenRequest(browser, refresh("/mcp", pair.RefreshToken), "invalid_grant")
 	next := oauthAppTokenRequest(browser, refresh(linkPath, pair.RefreshToken), "")
-	if next.ExpiresIn > 120 || next.RefreshToken == pair.RefreshToken {
+	if next.ExpiresIn > 300 || next.RefreshToken == pair.RefreshToken {
 		t.Fatal("CIMD refresh did not rotate within the pin deadline")
 	}
 	oauthAppTokenRequest(browser, refresh(linkPath, pair.RefreshToken), "invalid_grant")
@@ -229,6 +259,23 @@ func testAppIncomingCIMDAccess(t *testing.T, driver string) {
 		}
 	}
 	pair = oauthAppTokenRequest(browser, exchange(code()), "")
+	document = strings.Replace(document, `"none","private_key_jwt"`, `"private_key_jwt"`, 1)
+	if err := runPin("cimd-recheck", id); err == nil || observe().Pin.Generation != "" {
+		t.Fatal("removal of the public method did not revoke the pin", err)
+	}
+	browser.request(http.MethodGet, asMetadata, nil, http.StatusNotFound)
+	if _, _, err := oauth.ResolveAccess(ctx, link.Secret, pair.AccessToken); !errors.Is(err, core.ErrDenied) {
+		t.Fatal("revoked public pin still authorized bearer", err)
+	}
+	approvedRefresh = true
 	approve()
 	oauthAppTokenRequest(browser, refresh(linkPath, pair.RefreshToken), "invalid_grant")
+	pair = oauthAppTokenRequest(browser, exchange(code()), "")
+	approve()
+	oauthAppTokenRequest(browser, refresh(linkPath, pair.RefreshToken), "invalid_grant")
+	document = strings.Replace(chatGPTShapeCIMDDocument(id, oauthFixtureRedirect), `"refresh_token",`, "", 1)
+	document = strings.Replace(document, "jwks.json", "jwks.json?format=fixture", 1)
+	if err := runPin("cimd-recheck", id); err == nil || observe().Pin.Generation != "" {
+		t.Fatal("an unsupported optional key URL hid the loss of refresh", err)
+	}
 }

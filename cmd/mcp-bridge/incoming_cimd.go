@@ -143,7 +143,7 @@ func parseIncomingCIMD(body []byte, id string, redirects []string) (incomingCIMD
 	}
 	if doc.ClientID == "" || strings.TrimSpace(doc.ClientName) == "" || len(doc.ClientName) > 256 ||
 		strings.ContainsFunc(doc.ClientName, unicode.IsControl) || len(doc.RedirectURIs) > 8 ||
-		slices.Contains(grants, "") || slices.Contains(responses, "") || slices.Contains(methods, "") ||
+		!validIncomingCIMDList(grants) || !validIncomingCIMDList(responses) || !validIncomingCIMDList(methods) ||
 		(fields["token_endpoint_auth_method"] != nil && method == "") ||
 		(fields["token_endpoint_auth_method"] != nil && fields["token_endpoint_auth_methods_supported"] != nil &&
 			!slices.Contains(methods, method)) {
@@ -154,10 +154,11 @@ func parseIncomingCIMD(body []byte, id string, redirects []string) (incomingCIMD
 			return zero, errCIMDDocument
 		}
 	}
+	if methods == nil && method != "" {
+		methods = []string{method}
+	}
 	if doc.ClientID != id || !slices.Contains(responses, "code") || !slices.Contains(grants, "authorization_code") ||
-		(fields["token_endpoint_auth_method"] == nil && fields["token_endpoint_auth_methods_supported"] == nil) ||
-		(fields["token_endpoint_auth_method"] != nil && method != "none" && !slices.Contains(methods, "none")) ||
-		(fields["token_endpoint_auth_methods_supported"] != nil && !slices.Contains(methods, "none") && method != "none") {
+		!slices.Contains(methods, "none") {
 		return zero, errCIMDAuthorityChanged
 	}
 	for _, redirect := range redirects {
@@ -167,15 +168,35 @@ func parseIncomingCIMD(body []byte, id string, redirects []string) (incomingCIMD
 	}
 	doc.RedirectURIs = redirects
 	doc.Refresh = slices.Contains(grants, "refresh_token")
+	// Only the public intersection is installed. Ignore the known asymmetric
+	// alternatives and never use their key metadata to authenticate the client.
+	if raw := fields["jwks_uri"]; raw != nil && slices.Contains(methods, "private_key_jwt") {
+		var jwksURI string
+		if json.Unmarshal(raw, &jwksURI) != nil || !validIncomingCIMDURL(jwksURI) {
+			// Preserve the parsed grants so recheck can still revoke a lost refresh grant.
+			return doc, errCIMDProfile
+		}
+	}
 	if !slices.Equal(responses, []string{"code"}) ||
-		len(grants) > 2 || (len(grants) == 2 && !slices.Contains(grants, "refresh_token")) ||
-		(fields["token_endpoint_auth_method"] != nil && method != "none") ||
-		(fields["token_endpoint_auth_methods_supported"] != nil && !slices.Equal(methods, []string{"none"})) ||
+		slices.ContainsFunc(grants, func(grant string) bool {
+			return grant != "authorization_code" && grant != "refresh_token" && grant != "urn:ietf:params:oauth:grant-type:jwt-bearer"
+		}) ||
+		slices.ContainsFunc(methods, func(method string) bool { return method != "none" && method != "private_key_jwt" }) ||
 		fields["client_secret"] != nil || fields["client_secret_expires_at"] != nil ||
-		fields["jwks"] != nil || fields["jwks_uri"] != nil {
+		fields["jwks"] != nil || (fields["jwks_uri"] != nil && !slices.Contains(methods, "private_key_jwt")) {
 		return doc, errCIMDProfile
 	}
 	return doc, nil
+}
+
+func validIncomingCIMDList(values []string) bool {
+	for i, value := range values {
+		if strings.TrimSpace(value) == "" || strings.ContainsFunc(value, unicode.IsControl) ||
+			slices.Contains(values[:i], value) {
+			return false
+		}
+	}
+	return true
 }
 
 func validIncomingCIMDJSON(dec *json.Decoder, depth int) bool {

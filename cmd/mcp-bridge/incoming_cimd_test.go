@@ -25,6 +25,13 @@ type incomingCIMDTransport func(*http.Request) (*http.Response, error)
 
 func (f incomingCIMDTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func chatGPTShapeCIMDDocument(id, callback string) string {
+	return `{"client_id":"` + id + `","client_name":"Fixture","redirect_uris":["` + callback +
+		`"],"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["none","private_key_jwt"],` +
+		`"grant_types":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],` +
+		`"response_types":["code"],"token_endpoint_auth_signing_alg":"RS256","jwks_uri":"https://publisher.fixture.domain.com/jwks.json"}`
+}
+
 func TestIncomingCIMDPreflight(t *testing.T) {
 	const id = "https://clients.fixture.domain.com/metadata.json"
 	const callback = "http://127.0.0.1:6276/oauth/callback"
@@ -36,6 +43,7 @@ func TestIncomingCIMDPreflight(t *testing.T) {
 		success    bool
 	}{
 		{"valid", document, 200, true},
+		{"ChatGPT metadata shape", chatGPTShapeCIMDDocument(id, callback), 200, true},
 		{"redirect", document, 307, false},
 		{"oversize", document + strings.Repeat(" ", incomingCIMDMaxBody), 200, false},
 		{"nested duplicate", `{"extra":{"label":1,"label":2},` + document[1:], 200, false},
@@ -140,6 +148,43 @@ func TestIncomingCIMDPreflightTLS(t *testing.T) {
 	if err := runIncomingCIMDPreflight(t.Context(), client, &output, []string{"https://" + host + "/document", callback}); err != nil ||
 		documents.Load() != 1 || !strings.Contains(output.String(), `"refresh_token_supported":false`) {
 		t.Fatal("valid document was not accepted", err)
+	}
+}
+
+func TestIncomingCIMDPublicIntersection(t *testing.T) {
+	const id = "https://publisher.fixture.domain.com/doc"
+	const callback = "https://publisher.fixture.domain.com/callback"
+	document := chatGPTShapeCIMDDocument(id, callback)
+	for _, tt := range []struct {
+		name, from, to string
+		wantErr        error
+	}{
+		{"methods list only", `"token_endpoint_auth_method":"private_key_jwt",`, "", nil},
+		{"none removed", `"none","private_key_jwt"`, `"private_key_jwt"`, errCIMDAuthorityChanged},
+		{"no public grant", `"authorization_code",`, "", errCIMDAuthorityChanged},
+		{"no code response", `["code"]`, `["token"]`, errCIMDAuthorityChanged},
+		{"empty response list", `["code"]`, `[]`, errCIMDAuthorityChanged},
+		{"conflicting preference", `"none","private_key_jwt"`, `"none"`, errCIMDDocument},
+		{"shared secret method", `"none","private_key_jwt"`, `"none","private_key_jwt","client_secret_jwt"`, errCIMDProfile},
+		{"shared secret field", `"jwks_uri":`, `"client_secret":"fixture","jwks_uri":`, errCIMDProfile},
+		{"unknown grant", `"urn:ietf:params:oauth:grant-type:jwt-bearer"`, `"client_credentials"`, errCIMDProfile},
+		{"duplicate method", `"none","private_key_jwt"`, `"none","private_key_jwt","none"`, errCIMDDocument},
+		{"duplicate grant", `"authorization_code",`, `"authorization_code","authorization_code",`, errCIMDDocument},
+		{"duplicate response", `["code"]`, `["code","code"]`, errCIMDDocument},
+		{"null list item", `"none","private_key_jwt"`, `"none",null,"private_key_jwt"`, errCIMDDocument},
+		{"empty methods list", `["none","private_key_jwt"]`, `[]`, errCIMDDocument},
+		{"malformed jwks uri", `"https://publisher.fixture.domain.com/jwks.json"`, `3`, errCIMDProfile},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := strings.Replace(document, tt.from, tt.to, 1)
+			if body == document {
+				t.Fatal("fixture replacement missed")
+			}
+			doc, err := parseIncomingCIMD([]byte(body), id, []string{callback})
+			if !errors.Is(err, tt.wantErr) || (tt.wantErr == nil && !doc.Refresh) {
+				t.Fatal("unexpected projection", doc, err)
+			}
+		})
 	}
 }
 
