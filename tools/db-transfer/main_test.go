@@ -21,10 +21,7 @@ import (
 )
 
 func TestSQLiteToPostgreSQL(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("TEST_POSTGRES_DSN unset")
-	}
+	dsn := transferTarget(t)
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -33,19 +30,6 @@ func TestSQLiteToPostgreSQL(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	schema := fmt.Sprintf("transfer_%x", rand.Text()[:8])
-	admin, err := sql.Open("pgx", dsn)
-	must(err)
-	defer admin.Close()
-	_, err = admin.Exec("CREATE SCHEMA " + schema)
-	must(err)
-	defer admin.Exec("DROP SCHEMA " + schema + " CASCADE")
-	targetURL, err := url.Parse(dsn)
-	must(err)
-	params := targetURL.Query()
-	params.Set("search_path", schema)
-	targetURL.RawQuery = params.Encode()
-	dsn = targetURL.String()
 
 	path := filepath.Join(t.TempDir(), "source #?.db")
 	sourceURL := url.URL{Scheme: "file", Path: path}
@@ -160,6 +144,17 @@ func TestSQLiteToPostgreSQL(t *testing.T) {
 	must(err)
 	pin, err = source.ApproveIncomingCIMD(ctx, observed, pin)
 	must(err)
+	must(source.SetIncomingAutoCIMD(ctx, true))
+	auto, err := source.NewIncomingOAuth(pin.Origin, nil)
+	must(err)
+	const autoID = "https://auto.publisher.example.test/client.json"
+	_, autoLease, err := auto.BeginIncomingAutoCIMD(ctx, account.ID, autoID, pin.RedirectURIs[0])
+	must(err)
+	autoSnapshot, err := auto.CompleteIncomingAutoCIMD(ctx, autoLease, core.IncomingAutoCIMDResult{
+		Profile:    core.IncomingAutoCIMDProfile{ClientID: autoID, ClientName: "Automatic fixture", RedirectURIs: pin.RedirectURIs},
+		FreshUntil: time.Now().Add(5 * time.Minute),
+	})
+	must(err)
 	must(source.Close())
 
 	from, err := sql.Open("sqlite", sourceURL.String())
@@ -245,6 +240,13 @@ func TestSQLiteToPostgreSQL(t *testing.T) {
 	must(err)
 	if !reflect.DeepEqual(movedPin.Pin, pin) || !movedPin.Pin.ActiveAt(time.Now()) {
 		t.Fatal("incoming CIMD pin changed during transfer")
+	}
+	movedAuto, err := target.NewIncomingOAuth(pin.Origin, nil)
+	must(err)
+	movedSnapshot, nextLease, err := movedAuto.BeginIncomingAutoCIMD(ctx, account.ID, autoID, pin.RedirectURIs[0])
+	must(err)
+	if nextLease != nil || autoSnapshot.Generation != movedSnapshot.Generation || !reflect.DeepEqual(autoSnapshot.Profile, movedSnapshot.Profile) {
+		t.Fatal("automatic CIMD mode or snapshot changed during transfer")
 	}
 	restored, err := target.Session(ctx, session)
 	must(err)
@@ -335,6 +337,78 @@ func TestSQLiteToPostgreSQL(t *testing.T) {
 	if job.Event != "unavailable" || job.EpisodeID == "" {
 		t.Fatal("queued outage or its episode changed")
 	}
+}
+
+func TestSQLiteToPostgreSQLOlderVersion2(t *testing.T) {
+	dsn := transferTarget(t)
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "older.db")
+	key := []byte("0123456789abcdef0123456789abcdef")
+	source, err := core.Open(ctx, core.Config{Driver: "sqlite", DSN: path, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	owner, err := source.Register(ctx, "legacy", "example-password", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "DROP TABLE bridge_auto_cimd_holds"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transfer(ctx, path, dsn); err == nil || err.Error() != "SQLite source has an incomplete automatic CIMD schema" {
+		t.Fatalf("expected partial auto CIMD schema to be refused: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "DROP TABLE bridge_auto_cimd"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transfer(ctx, path, dsn); err != nil {
+		t.Fatal(err)
+	}
+	target, err := core.Open(ctx, core.Config{Driver: "postgres", DSN: dsn, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	accounts, err := target.Accounts(ctx, owner.ID)
+	if err != nil || len(accounts) != 1 || accounts[0] != owner {
+		t.Fatalf("legacy account did not survive transfer: %v", err)
+	}
+}
+
+func transferTarget(t *testing.T) string {
+	t.Helper()
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN unset")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	schema := fmt.Sprintf("transfer_%x", rand.Text()[:8])
+	admin, err := sql.Open("pgx", dsn)
+	must(err)
+	t.Cleanup(func() { admin.Close() })
+	_, err = admin.Exec("CREATE SCHEMA " + schema)
+	must(err)
+	t.Cleanup(func() { admin.Exec("DROP SCHEMA " + schema + " CASCADE") })
+	targetURL, err := url.Parse(dsn)
+	must(err)
+	params := targetURL.Query()
+	params.Set("search_path", schema)
+	targetURL.RawQuery = params.Encode()
+	return targetURL.String()
 }
 
 func tableRows(t *testing.T, db *sql.DB, query string) []string {

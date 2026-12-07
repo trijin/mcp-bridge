@@ -162,6 +162,11 @@ func (s *Core) writeIncomingCIMDPin(ctx context.Context, expected IncomingCIMDOb
 		default:
 			pins = append(pins, *next)
 		}
+		if next != nil && !renew {
+			if err := deleteAutoCIMDOnApproval(ctx, tx, *next); err != nil {
+				return err
+			}
+		}
 		value, err := json.Marshal(incomingCIMDCatalogState{Revision: random(), Pins: pins})
 		if err != nil {
 			return err

@@ -5,6 +5,7 @@ go 1.25.0
 require (
 	github.com/jackc/pgx/v5 v5.9.2
 	golang.org/x/crypto v0.41.0
+	golang.org/x/net v0.42.0
 	modernc.org/sqlite v1.38.2
 )
 

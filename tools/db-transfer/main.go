@@ -28,16 +28,22 @@ var targetSchema = []string{
 	"CREATE TABLE IF NOT EXISTS bridge_tickets (digest TEXT PRIMARY KEY, kind TEXT NOT NULL, owner TEXT NOT NULL REFERENCES bridge_accounts(id) ON DELETE CASCADE, expires BIGINT NOT NULL)",
 	"CREATE INDEX IF NOT EXISTS bridge_outbox_ready ON bridge_records (kind,ready_at,owner,id) WHERE kind='outbox'",
 	"CREATE TABLE IF NOT EXISTS bridge_down_attempts (owner TEXT NOT NULL REFERENCES bridge_accounts(id) ON DELETE CASCADE, episode TEXT NOT NULL, delivery TEXT NOT NULL, PRIMARY KEY(owner,episode,delivery))",
+	"CREATE TABLE IF NOT EXISTS bridge_auto_cimd (id TEXT PRIMARY KEY, issuer TEXT NOT NULL, client_id TEXT NOT NULL, state TEXT NOT NULL, generation TEXT NOT NULL, touched BIGINT NOT NULL, lease_until BIGINT NOT NULL)",
+	"CREATE TABLE IF NOT EXISTS bridge_auto_cimd_holds (owner TEXT NOT NULL REFERENCES bridge_accounts(id) ON DELETE CASCADE, profile TEXT NOT NULL REFERENCES bridge_auto_cimd(id) ON DELETE CASCADE, expires BIGINT NOT NULL, PRIMARY KEY(owner,profile))",
+	"CREATE INDEX IF NOT EXISTS bridge_auto_cimd_holds_profile ON bridge_auto_cimd_holds(profile,expires)",
 }
 
 var tables = []struct {
 	name, columns string
+	optional      bool
 }{
-	{"bridge_config", "id,value"},
-	{"bridge_accounts", "id,login,password,admin,blocked"},
-	{"bridge_records", "owner,kind,id,lookup,value,ready_at,outage_started"},
-	{"bridge_tickets", "digest,kind,owner,expires"},
-	{"bridge_down_attempts", "owner,episode,delivery"},
+	{"bridge_config", "id,value", false},
+	{"bridge_accounts", "id,login,password,admin,blocked", false},
+	{"bridge_records", "owner,kind,id,lookup,value,ready_at,outage_started", false},
+	{"bridge_tickets", "digest,kind,owner,expires", false},
+	{"bridge_down_attempts", "owner,episode,delivery", false},
+	{"bridge_auto_cimd", "id,issuer,client_id,state,generation,touched,lease_until", true},
+	{"bridge_auto_cimd_holds", "owner,profile,expires", true},
 }
 
 var errNonempty = errors.New("PostgreSQL already contains MCP Bridge data")
@@ -83,6 +89,12 @@ func transfer(ctx context.Context, path, dsn string) ([]int64, error) {
 	err = from.QueryRowContext(ctx, "SELECT value FROM bridge_config WHERE id='schema'").Scan(&version)
 	if err != nil || version != schemaVersion {
 		return nil, fmt.Errorf("SQLite source must be a readable MCP Bridge database with schema version %s", schemaVersion)
+	}
+	var autoCIMDTables int
+	err = from.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table'
+		AND name IN ('bridge_auto_cimd','bridge_auto_cimd_holds')`).Scan(&autoCIMDTables)
+	if err != nil || autoCIMDTables == 1 {
+		return nil, errors.New("SQLite source has an incomplete automatic CIMD schema")
 	}
 	target, err := sql.Open("pgx", dsn)
 	if err != nil {
@@ -130,6 +142,9 @@ func transfer(ctx context.Context, path, dsn string) ([]int64, error) {
 	}
 	counts := make([]int64, len(tables))
 	for i, table := range tables {
+		if table.optional && autoCIMDTables == 0 {
+			continue
+		}
 		n, err := copyTable(ctx, from, to, table.name, table.columns)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", table.name, err)
