@@ -161,8 +161,16 @@ func newHTTPHandler(origin string, backend gateway.CoreBackend, refresh func(con
 }
 
 func newHTTPHandlerWithGateway(origin string, backend gateway.CoreBackend, refresh func(context.Context, string, string) error, streams context.Context, gatewayHandler http.Handler) (http.Handler, error) {
+	return newHTTPHandlerWithCIMD(origin, backend, refresh, streams, gatewayHandler, gateway.NewIncomingCIMDHTTPClient())
+}
+
+func newHTTPHandlerWithCIMD(origin string, backend gateway.CoreBackend, refresh func(context.Context, string, string) error, streams context.Context, gatewayHandler http.Handler, client *http.Client) (http.Handler, error) {
+	var operator web.IncomingCIMDOperator
+	if backend.IncomingOAuth != nil {
+		operator = incomingCIMDOperator{db: backend.DB, origin: origin, client: client, hasStaticClient: backend.IncomingOAuth.HasStaticClient}
+	}
 	cabinet, err := web.New(backend.DB, web.Config{PublicBaseURL: origin, Refresh: refresh,
-		IncomingOAuth: backend.IncomingOAuth, UpstreamOAuth: gateway.NewUpstreamOAuthFlow(backend, origin)})
+		IncomingOAuth: backend.IncomingOAuth, IncomingCIMD: operator, UpstreamOAuth: gateway.NewUpstreamOAuthFlow(backend, origin)})
 	if err != nil {
 		return nil, errors.New("failed to initialize the cabinet; check PUBLIC_BASE_URL")
 	}

@@ -104,6 +104,11 @@ func (o *IncomingOAuth) CheckCIMDCatalog(ctx context.Context) error {
 	return nil
 }
 
+func (o *IncomingOAuth) HasStaticClient(id string) bool {
+	_, exists := o.clients[id]
+	return exists
+}
+
 // BindAuthorization records the exact identity trusted by the browser flow.
 // An empty generation identifies the existing statically registered client.
 func (o *IncomingOAuth) BindAuthorization(ctx context.Context, q IncomingOAuthRequest) (string, error) {

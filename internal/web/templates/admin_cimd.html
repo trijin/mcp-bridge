@@ -1,0 +1,63 @@
+{{define "content"}}
+{{$data := .Data}}
+<p><a href="/admin">← Управление</a></p>
+{{if $data.Notice}}<p role="status">{{$data.Notice}}</p>{{end}}
+<section class="panel">
+  <h2>Входящий OAuth для подключаемого клиента</h2>
+  <p>Публичный адрес Bridge <code>{{$data.Origin}}</code></p>
+  {{if not $data.HTTPS}}
+  <p>Требуется HTTPS в <code>PUBLIC_BASE_URL</code>.</p>
+  {{else if not $data.Enabled}}
+  <p>Управление CIMD недоступно для этого экземпляра.</p>
+  {{else}}
+  <p>Пока действует закрепление, экземпляр публично объявляет поддержку CIMD через discovery. Клиент с поддержкой CIMD может автоматически выбрать этот способ входа для защищённой MCP-ссылки.</p>
+  <form method="post" action="/admin/cimd" class="stack form-width">
+    {{template "csrf" .}}
+    <label>Точный HTTPS URL документа (client ID)<input type="url" name="client_id" required maxlength="2048" placeholder="https://client.example/oauth/client.json"></label>
+    <label>Разрешённые callback URI<textarea name="redirects" rows="4" required placeholder="https://client.example/oauth/callback"></textarea></label>
+    <p class="hint">От одного до четырёх точных URI, по одному на строку.</p>
+    <button type="submit" name="action" value="check">Проверить документ</button>
+  </form>
+  {{end}}
+</section>
+{{if $data.Preview}}
+{{$preview := $data.Preview}}
+<section class="panel section-actions">
+  <h2>Подтверждение одобрения</h2>
+  <p>Документ подтвердил выбранные параметры. Перед сохранением Bridge получит его повторно.</p>
+  {{template "cimd-selection" $preview}}
+  {{if $preview.Generation}}<p>Новое одобрение заменит текущее закрепление и прекратит доступ по ранее выданным с ним токенам.</p>{{end}}
+  <form method="post" action="/admin/cimd">
+    {{template "csrf" .}}
+    <input type="hidden" name="confirmation" value="{{$data.Confirmation}}">
+    <button type="submit" name="action" value="approve">Одобрить клиент и callback</button>
+  </form>
+</section>
+{{end}}
+{{if $data.Enabled}}
+<section class="panel section-actions">
+  <h2>Закрепления для этого адреса Bridge</h2>
+  {{range $data.Pins}}
+  <article class="section-actions">
+    {{template "cimd-selection" .IncomingCIMDPin}}
+    <p>{{if .Active}}Действует{{else}}Истекло{{end}} · до <time datetime="{{.ExpiresAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{.ExpiresAt.UTC.Format "02.01.2006 15:04:05"}} UTC</time></p>
+    <form method="post" action="/admin/cimd" class="actions">
+      {{template "csrf" $}}
+      <input type="hidden" name="client_id" value="{{.ClientID}}">
+      <input type="hidden" name="generation" value="{{.Generation}}">
+      {{if .Active}}<button type="submit" name="action" value="recheck">Проверить повторно</button>{{end}}
+      <button type="submit" class="danger" name="action" value="revoke">Отозвать</button>
+    </form>
+  </article>
+  {{else}}<p>Закреплений пока нет.</p>{{end}}
+</section>
+{{end}}
+{{end}}
+{{define "cimd-selection"}}
+<h3>{{.ClientName}}</h3>
+<ul class="plain-list">
+  <li>Client ID <code>{{.ClientID}}</code></li>
+  {{range .RedirectURIs}}<li>Callback <code>{{.}}</code></li>{{end}}
+  <li>Публичная авторизация <code>none</code>{{if .Refresh}} с обновлением токена{{end}}</li>
+</ul>
+{{end}}

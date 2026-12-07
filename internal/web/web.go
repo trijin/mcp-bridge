@@ -21,13 +21,14 @@ import (
 	"mcp-bridge/internal/gateway"
 )
 
-//go:embed templates/base.html templates/home.html templates/auth.html templates/admin.html templates/invite.html templates/secret.html templates/message.html templates/upstream.html templates/upstreams.html templates/grant.html templates/grants.html templates/policy.html templates/notifications.html templates/channel.html templates/inbox.html templates/debug.html templates/incoming_oauth_consent.html templates/incoming_oauth_grant.html static/bridge.css static/incoming_oauth_consent.js
+//go:embed templates/base.html templates/home.html templates/auth.html templates/admin.html templates/admin_cimd.html templates/invite.html templates/secret.html templates/message.html templates/upstream.html templates/upstreams.html templates/grant.html templates/grants.html templates/policy.html templates/notifications.html templates/channel.html templates/inbox.html templates/debug.html templates/incoming_oauth_consent.html templates/incoming_oauth_grant.html static/bridge.css static/incoming_oauth_consent.js
 var webFiles embed.FS
 
 type Config struct {
 	PublicBaseURL string
 	Refresh       func(context.Context, string, string) error
 	IncomingOAuth *core.IncomingOAuth
+	IncomingCIMD  IncomingCIMDOperator
 	UpstreamOAuth *gateway.UpstreamOAuthFlow
 }
 
@@ -99,7 +100,7 @@ func newApp(db *core.Core, cfg Config) (*App, error) {
 	if err := a.csrfOrigin.AddTrustedOrigin(cfg.PublicBaseURL); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"home", "auth", "admin", "invite", "secret", "message", "upstreams", "upstream", "grants", "grant", "policy", "notifications", "channel", "inbox", "debug", "incoming_oauth_consent", "incoming_oauth_grant"} {
+	for _, name := range []string{"home", "auth", "admin", "admin_cimd", "invite", "secret", "message", "upstreams", "upstream", "grants", "grant", "policy", "notifications", "channel", "inbox", "debug", "incoming_oauth_consent", "incoming_oauth_grant"} {
 		a.views[name], err = template.ParseFS(webFiles, "templates/base.html", "templates/"+name+".html")
 		if err != nil {
 			return nil, err
@@ -129,6 +130,8 @@ func (a *App) mountAccounts(login http.HandlerFunc) {
 	a.mux.HandleFunc("POST /admin/settings", a.admin(a.adminSettings))
 	a.mux.HandleFunc("POST /admin/accounts", a.admin(a.adminCreate))
 	a.mux.HandleFunc("POST /admin/accounts/{id}", a.admin(a.adminManage))
+	a.mux.HandleFunc("GET /admin/cimd", a.admin(a.adminCIMDPage))
+	a.mux.HandleFunc("POST /admin/cimd", a.admin(a.adminCIMDAction))
 }
 
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {

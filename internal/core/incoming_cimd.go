@@ -15,6 +15,8 @@ const (
 	IncomingCIMDMaxAge  = 24 * time.Hour
 )
 
+var ErrIncomingCIMDQuota = errors.New("достигнут предел закреплений CIMD")
+
 // IncomingCIMDPin is an operator-approved snapshot for one exact client and issuer.
 type IncomingCIMDPin struct {
 	Origin       string    `json:"origin"`
@@ -31,7 +33,7 @@ type incomingCIMDCatalogState struct {
 	Pins     []IncomingCIMDPin `json:"pins"`
 }
 
-// IncomingCIMDObservation binds a CLI operation to the catalog it read before
+// IncomingCIMDObservation binds an operator action to the catalog it read before
 // fetching a document. The revision also distinguishes an absent pin after a
 // concurrent approve/revoke from an originally absent pin.
 type IncomingCIMDObservation struct {
@@ -40,22 +42,17 @@ type IncomingCIMDObservation struct {
 	origin, id string
 }
 
+// Revision identifies the whole catalog snapshot, including absent entries.
+func (o IncomingCIMDObservation) Revision() string { return o.revision }
+
 func (p IncomingCIMDPin) ActiveAt(now time.Time) bool {
 	return p.Generation != "" && now.Before(p.ExpiresAt)
 }
 
 func (s *Core) ObserveIncomingCIMD(ctx context.Context, origin, id string) (IncomingCIMDObservation, error) {
 	observation := IncomingCIMDObservation{origin: origin, id: id}
-	var raw string
-	err := s.db.QueryRowContext(ctx, "SELECT value FROM bridge_config WHERE id=$1", incomingCIMDCatalog).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return observation, nil
-	}
+	catalog, err := readIncomingCIMDCatalog(ctx, s.db, false)
 	if err != nil {
-		return IncomingCIMDObservation{}, err
-	}
-	var catalog incomingCIMDCatalogState
-	if err := json.Unmarshal([]byte(raw), &catalog); err != nil {
 		return IncomingCIMDObservation{}, err
 	}
 	observation.revision = catalog.Revision
@@ -66,6 +63,14 @@ func (s *Core) ObserveIncomingCIMD(ctx context.Context, origin, id string) (Inco
 		}
 	}
 	return observation, nil
+}
+
+func (s *Core) ListIncomingCIMD(ctx context.Context, origin string) ([]IncomingCIMDPin, error) {
+	catalog, err := readIncomingCIMDCatalog(ctx, s.db, false)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(catalog.Pins, func(pin IncomingCIMDPin) bool { return pin.Origin != origin }), nil
 }
 
 // ApproveIncomingCIMD replaces the expected snapshot with a new generation.
@@ -153,7 +158,7 @@ func (s *Core) writeIncomingCIMDPin(ctx context.Context, expected IncomingCIMDOb
 		case i >= 0:
 			pins[i] = *next
 		case len(pins) >= incomingCIMDQuota:
-			return errors.New("достигнут предел закреплений CIMD")
+			return ErrIncomingCIMDQuota
 		default:
 			pins = append(pins, *next)
 		}

@@ -25,6 +25,9 @@ const incomingCIMDMaxBody = 5000
 var errCIMDDocument = errors.New("документ CIMD не соответствует профилю")
 var errCIMDAuthorityChanged = errors.New("документ CIMD не подтверждает идентификатор, метод, grant или callback")
 var errCIMDProfile = errors.New("документ CIMD выходит за границы публичного профиля")
+var errCIMDFetch = errors.New("не удалось получить документ CIMD")
+var errCIMDSelection = errors.New("требуются точный публичный HTTPS URL CIMD и от одного до четырёх callback URI")
+var errCIMDCallback = errors.New("недопустимый или повторный callback CIMD")
 
 func runIncomingCIMDPreflight(ctx context.Context, client *http.Client, output io.Writer, args []string) error {
 	if err := validateIncomingCIMDArgs(args); err != nil {
@@ -39,11 +42,11 @@ func runIncomingCIMDPreflight(ctx context.Context, client *http.Client, output i
 
 func validateIncomingCIMDArgs(args []string) error {
 	if len(args) < 2 || len(args) > 5 || !validIncomingCIMDURL(args[0]) {
-		return errors.New("требуются точный публичный HTTPS URL CIMD и от одного до четырёх callback URI")
+		return errCIMDSelection
 	}
 	for i, redirect := range args[1:] {
 		if !validIncomingCIMDRedirect(redirect) || slices.Contains(args[1:i+1], redirect) {
-			return errors.New("недопустимый или повторный callback CIMD")
+			return errCIMDCallback
 		}
 	}
 	return nil
@@ -66,7 +69,7 @@ func fetchIncomingCIMD(ctx context.Context, client *http.Client, id string, redi
 	resp, err := client.Do(req)
 	response.received = time.Now()
 	if err != nil {
-		return zero, response, errors.New("не удалось получить документ CIMD")
+		return zero, response, errCIMDFetch
 	}
 	defer resp.Body.Close()
 	contentType, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
