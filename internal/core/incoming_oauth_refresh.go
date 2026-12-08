@@ -221,7 +221,7 @@ func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (In
 			if !step.observation.Profile.Refresh {
 				return ErrDenied
 			}
-			if err := retainAutoCIMD(ctx, tx, step.observation, now, time.Unix(family.ExpiresAt, 0)); err != nil {
+			if err := retainAutoCIMDArtifact(ctx, tx, step.observation, "grant", claims.GrantID, now, time.Unix(family.ExpiresAt, 0)); err != nil {
 				return err
 			}
 			if err := o.pruneExpired(ctx, tx, claims.Owner); err != nil {

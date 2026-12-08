@@ -31,6 +31,8 @@ var targetSchema = []string{
 	"CREATE TABLE IF NOT EXISTS bridge_auto_cimd (id TEXT PRIMARY KEY, issuer TEXT NOT NULL, client_id TEXT NOT NULL, state TEXT NOT NULL, generation TEXT NOT NULL, touched BIGINT NOT NULL, lease_until BIGINT NOT NULL)",
 	"CREATE TABLE IF NOT EXISTS bridge_auto_cimd_holds (owner TEXT NOT NULL REFERENCES bridge_accounts(id) ON DELETE CASCADE, profile TEXT NOT NULL REFERENCES bridge_auto_cimd(id) ON DELETE CASCADE, expires BIGINT NOT NULL, PRIMARY KEY(owner,profile))",
 	"CREATE INDEX IF NOT EXISTS bridge_auto_cimd_holds_profile ON bridge_auto_cimd_holds(profile,expires)",
+	"CREATE TABLE IF NOT EXISTS bridge_auto_cimd_artifact_holds (owner TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, profile TEXT NOT NULL REFERENCES bridge_auto_cimd(id) ON DELETE CASCADE, expires BIGINT NOT NULL, PRIMARY KEY(owner,kind,id), FOREIGN KEY(owner,kind,id) REFERENCES bridge_records(owner,kind,id) ON DELETE CASCADE)",
+	"CREATE INDEX IF NOT EXISTS bridge_auto_cimd_artifact_holds_profile ON bridge_auto_cimd_artifact_holds(profile,expires)",
 }
 
 var tables = []struct {
@@ -44,6 +46,7 @@ var tables = []struct {
 	{"bridge_down_attempts", "owner,episode,delivery", false},
 	{"bridge_auto_cimd", "id,issuer,client_id,state,generation,touched,lease_until", true},
 	{"bridge_auto_cimd_holds", "owner,profile,expires", true},
+	{"bridge_auto_cimd_artifact_holds", "owner,kind,id,profile,expires", true},
 }
 
 var errNonempty = errors.New("PostgreSQL already contains MCP Bridge data")
@@ -91,9 +94,13 @@ func transfer(ctx context.Context, path, dsn string) ([]int64, error) {
 		return nil, fmt.Errorf("SQLite source must be a readable MCP Bridge database with schema version %s", schemaVersion)
 	}
 	var autoCIMDTables int
-	err = from.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table'
-		AND name IN ('bridge_auto_cimd','bridge_auto_cimd_holds')`).Scan(&autoCIMDTables)
-	if err != nil || autoCIMDTables == 1 {
+	var artifactHolds, artifactSchema bool
+	err = from.QueryRowContext(ctx, `SELECT
+		count(*) FILTER (WHERE name IN ('bridge_auto_cimd','bridge_auto_cimd_holds')),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='bridge_auto_cimd_artifact_holds'),
+		EXISTS(SELECT 1 FROM bridge_config WHERE id='schema-auto-cimd-artifact-holds' AND value='1')
+		FROM sqlite_schema WHERE type='table'`).Scan(&autoCIMDTables, &artifactHolds, &artifactSchema)
+	if err != nil || autoCIMDTables == 1 || artifactSchema != artifactHolds || artifactHolds && autoCIMDTables != 2 {
 		return nil, errors.New("SQLite source has an incomplete automatic CIMD schema")
 	}
 	target, err := sql.Open("pgx", dsn)
@@ -126,7 +133,7 @@ func transfer(ctx context.Context, path, dsn string) ([]int64, error) {
 		query := "SELECT EXISTS(SELECT 1 FROM " + table.name
 		var args []any
 		if table.name == "bridge_config" {
-			query += " WHERE id <> 'schema' OR value <> $1"
+			query += " WHERE NOT ((id='schema' AND value=$1) OR (id='schema-auto-cimd-artifact-holds' AND value='1'))"
 			args = append(args, schemaVersion)
 		}
 		var exists bool
@@ -137,12 +144,13 @@ func transfer(ctx context.Context, path, dsn string) ([]int64, error) {
 			return nil, errNonempty
 		}
 	}
-	if _, err := to.ExecContext(ctx, "DELETE FROM bridge_config WHERE id='schema' AND value=$1", schemaVersion); err != nil {
+	if _, err := to.ExecContext(ctx, `DELETE FROM bridge_config WHERE (id='schema' AND value=$1)
+		OR (id='schema-auto-cimd-artifact-holds' AND value='1')`, schemaVersion); err != nil {
 		return nil, errors.New("could not prepare default PostgreSQL schema row for copy")
 	}
 	counts := make([]int64, len(tables))
 	for i, table := range tables {
-		if table.optional && autoCIMDTables == 0 {
+		if table.optional && autoCIMDTables == 0 || table.name == "bridge_auto_cimd_artifact_holds" && !artifactHolds {
 			continue
 		}
 		n, err := copyTable(ctx, from, to, table.name, table.columns)

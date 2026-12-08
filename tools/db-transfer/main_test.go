@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -145,15 +147,29 @@ func TestSQLiteToPostgreSQL(t *testing.T) {
 	pin, err = source.ApproveIncomingCIMD(ctx, observed, pin)
 	must(err)
 	must(source.SetIncomingAutoCIMD(ctx, true))
-	auto, err := source.NewIncomingOAuth(pin.Origin, nil)
+	unavailable := func(context.Context, string) core.IncomingAutoCIMDResult {
+		return core.IncomingAutoCIMDResult{Failure: core.IncomingAutoCIMDTransient}
+	}
+	auto, err := source.NewIncomingOAuthWithAutoCIMD(pin.Origin, nil, unavailable)
 	must(err)
 	const autoID = "https://auto.publisher.example.test/client.json"
 	_, autoLease, err := auto.BeginIncomingAutoCIMD(ctx, account.ID, autoID, pin.RedirectURIs[0])
 	must(err)
 	autoSnapshot, err := auto.CompleteIncomingAutoCIMD(ctx, autoLease, core.IncomingAutoCIMDResult{
-		Profile:    core.IncomingAutoCIMDProfile{ClientID: autoID, ClientName: "Automatic fixture", RedirectURIs: pin.RedirectURIs},
+		Profile:    core.IncomingAutoCIMDProfile{ClientID: autoID, ClientName: "Automatic fixture", RedirectURIs: pin.RedirectURIs, Refresh: true},
 		FreshUntil: time.Now().Add(5 * time.Minute),
 	})
+	must(err)
+	const verifier = "fixture-verifier-with-at-least-43-characters"
+	challenge := sha256.Sum256([]byte(verifier))
+	autoRequest := core.IncomingOAuthRequest{ClientID: autoID, RedirectURI: pin.RedirectURIs[0], Resource: pin.Origin + "/mcp",
+		Challenge: base64.RawURLEncoding.EncodeToString(challenge[:]), ChallengeMethod: "S256"}
+	consent, err := auto.BeginAutoConsent(ctx, session, autoRequest)
+	must(err)
+	decision, err := auto.DecideConsent(ctx, session, consent, true, &core.Policy{})
+	must(err)
+	pair, err := auto.RedeemCodeWithRefresh(ctx, core.IncomingOAuthExchange{ClientID: autoID, RedirectURI: autoRequest.RedirectURI,
+		Resource: autoRequest.Resource, Code: decision.Code, Verifier: verifier})
 	must(err)
 	must(source.Close())
 
@@ -241,12 +257,22 @@ func TestSQLiteToPostgreSQL(t *testing.T) {
 	if !reflect.DeepEqual(movedPin.Pin, pin) || !movedPin.Pin.ActiveAt(time.Now()) {
 		t.Fatal("incoming CIMD pin changed during transfer")
 	}
-	movedAuto, err := target.NewIncomingOAuth(pin.Origin, nil)
+	movedAuto, err := target.NewIncomingOAuthWithAutoCIMD(pin.Origin, nil, unavailable)
 	must(err)
 	movedSnapshot, nextLease, err := movedAuto.BeginIncomingAutoCIMD(ctx, account.ID, autoID, pin.RedirectURIs[0])
 	must(err)
 	if nextLease != nil || autoSnapshot.Generation != movedSnapshot.Generation || !reflect.DeepEqual(autoSnapshot.Profile, movedSnapshot.Profile) {
 		t.Fatal("automatic CIMD mode or snapshot changed during transfer")
+	}
+	movedPair, err := movedAuto.Refresh(ctx, core.IncomingOAuthRefresh{ClientID: autoID, Resource: autoRequest.Resource, RefreshToken: pair.RefreshToken})
+	must(err)
+	movedOwner, movedGrant, err := movedAuto.ResolveAccess(ctx, "", movedPair.AccessToken)
+	must(err)
+	must(target.RevokeIncomingOAuthGrant(ctx, movedOwner, movedGrant.ID))
+	var held bool
+	must(to.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM bridge_auto_cimd_artifact_holds WHERE owner=$1 AND kind='grant' AND id=$2)", movedOwner, movedGrant.ID).Scan(&held))
+	if held {
+		t.Fatal("copied grant hold did not cascade on revoke")
 	}
 	restored, err := target.Session(ctx, session)
 	must(err)
@@ -361,7 +387,39 @@ func TestSQLiteToPostgreSQLOlderVersion2(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.ExecContext(ctx, "DROP TABLE bridge_auto_cimd_holds"); err != nil {
+	if _, err := db.ExecContext(ctx, "DROP TABLE bridge_auto_cimd_artifact_holds; DELETE FROM bridge_config WHERE id='schema-auto-cimd-artifact-holds'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO bridge_config(id,value)
+		VALUES ('incoming-cimd-automatic','{"enabled":true,"revision":"legacy"}');
+		INSERT INTO bridge_auto_cimd(id,issuer,client_id,state,generation,touched,lease_until)
+		VALUES ('legacy-profile','https://bridge.example.test','https://client.example.test/id','{}','legacy',0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO bridge_auto_cimd_holds(owner,profile,expires) VALUES ($1,'legacy-profile',$2)",
+		owner.ID, time.Now().Add(30*24*time.Hour).UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	legacyDSN := transferTarget(t)
+	if _, err := transfer(ctx, path, legacyDSN); err != nil {
+		t.Fatal(err)
+	}
+	legacyTarget, err := core.Open(ctx, core.Config{Driver: "postgres", DSN: legacyDSN, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacyTarget.Close()
+	snapshot, err := sql.Open("pgx", legacyDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	var remaining int
+	err = snapshot.QueryRowContext(ctx, "SELECT count(*) FROM bridge_auto_cimd").Scan(&remaining)
+	if err != nil || remaining != 0 {
+		t.Fatal("legacy auto holds were not retired on target startup", err)
+	}
+	if _, err := db.ExecContext(ctx, "DELETE FROM bridge_config WHERE id='incoming-cimd-automatic'; DROP TABLE bridge_auto_cimd_holds"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := transfer(ctx, path, dsn); err == nil || err.Error() != "SQLite source has an incomplete automatic CIMD schema" {

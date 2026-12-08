@@ -221,7 +221,11 @@ func TestIncomingAutoCIMDQuotas(t *testing.T) {
 				if _, _, err := lockAutoCIMD(f.ctx, tx); err != nil {
 					return err
 				}
-				return retainAutoCIMD(f.ctx, tx, observation, f.now, f.now.Add(time.Hour))
+				record := fmt.Sprintf("fixture-%d", i)
+				if err := f.first.core.store(f.ctx, tx, owner, "grant", record, "", Grant{}); err != nil {
+					return err
+				}
+				return retainAutoCIMDArtifact(f.ctx, tx, observation, "grant", record, f.now, f.now.Add(time.Hour))
 			}), nil)
 			// Spread out requests so the 8-per-domain/owner window can roll
 			// while the extended flow holds remain live.
@@ -238,7 +242,10 @@ func TestIncomingAutoCIMDQuotas(t *testing.T) {
 			t.Fatal("a different owner should reserve the shared ID", err)
 		}
 		var count int
-		err = f.first.core.db.QueryRowContext(f.ctx, "SELECT count(*) FROM bridge_auto_cimd_holds WHERE profile=$1", obs.identity.key()).Scan(&count)
+		err = f.first.core.db.QueryRowContext(f.ctx, `SELECT count(*) FROM (
+			SELECT owner FROM bridge_auto_cimd_holds WHERE profile=$1 AND expires>$2
+			UNION SELECT owner FROM bridge_auto_cimd_artifact_holds WHERE profile=$1 AND expires>$2
+		) AS holders`, obs.identity.key(), f.now.UnixNano()).Scan(&count)
 		checkAccountErr(t, err, nil)
 		if count != 2 {
 			t.Fatal("shared profile not charged to both owners", count)
@@ -249,7 +256,9 @@ func TestIncomingAutoCIMDQuotas(t *testing.T) {
 			_, err := f.first.core.db.ExecContext(f.ctx, "INSERT INTO bridge_auto_cimd(id,issuer,client_id,state,generation,touched,lease_until) VALUES ($1,$1,$1,'{}','',0,0)", key)
 			checkAccountErr(t, err, nil)
 			if i != autoCIMDOwnerProfiles {
-				_, err = f.first.core.db.ExecContext(f.ctx, "INSERT INTO bridge_auto_cimd_holds(owner,profile,expires) VALUES ('c',$1,$2)", key, f.now.Add(time.Hour).UnixNano())
+				_, err = f.first.core.db.ExecContext(f.ctx, "INSERT INTO bridge_records(owner,kind,id,value) VALUES ('c','grant',$1,'{}')", key)
+				checkAccountErr(t, err, nil)
+				_, err = f.first.core.db.ExecContext(f.ctx, "INSERT INTO bridge_auto_cimd_artifact_holds(owner,kind,id,profile,expires) VALUES ('c','grant',$1,$1,$2)", key, f.now.Add(time.Hour).UnixNano())
 				checkAccountErr(t, err, nil)
 			}
 		}
@@ -294,10 +303,12 @@ func TestIncomingAutoCIMDOlderSchemaUpgrade(t *testing.T) {
 	testAutoCIMD(t, func(f autoCIMDFixture) {
 		t := f.t
 		db := f.first.core
-		for _, table := range []string{"bridge_auto_cimd_holds", "bridge_auto_cimd"} {
+		for _, table := range []string{"bridge_auto_cimd_artifact_holds", "bridge_auto_cimd_holds", "bridge_auto_cimd"} {
 			_, err := db.db.ExecContext(f.ctx, "DROP TABLE "+table)
 			checkAccountErr(t, err, nil)
 		}
+		_, err := db.db.ExecContext(f.ctx, "DELETE FROM bridge_config WHERE id=$1", autoCIMDArtifactSchema)
+		checkAccountErr(t, err, nil)
 		legacy, err := OpenExisting(f.ctx, f.cfg)
 		checkAccountErr(t, err, nil)
 		t.Cleanup(func() { legacy.Close() })

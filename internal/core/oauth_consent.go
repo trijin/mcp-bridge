@@ -284,13 +284,13 @@ func (o *IncomingOAuth) startConsent(ctx context.Context, session string, q Inco
 			record.AutoGeneration, record.AutoClientName = step.observation.Generation, step.observation.Profile.ClientName
 			now := time.Now()
 			expires := now.Add(oauthConsentTTL).Unix()
-			if err := retainAutoCIMD(ctx, tx, step.observation, now, time.Unix(expires, 0)); err != nil {
-				return err
-			}
 			if err := o.pruneExpired(ctx, tx, owner); err != nil {
 				return err
 			}
-			return o.saveFlowRecordUntil(ctx, tx, owner, oauthAutoConsentKind, token, expires, record)
+			if err := o.saveFlowRecordUntil(ctx, tx, owner, oauthAutoConsentKind, token, expires, record); err != nil {
+				return err
+			}
+			return retainAutoCIMDArtifact(ctx, tx, step.observation, oauthAutoConsentKind, digest(token), now, time.Unix(expires, 0))
 		}
 		if err := o.pruneExpired(ctx, tx, owner); err != nil {
 			return err
@@ -469,12 +469,13 @@ func (o *IncomingOAuth) decideConsent(ctx context.Context, session, token string
 		}
 		now := time.Now()
 		expires := now.Add(oauthCodeTTL).Unix()
-		if codeKind == oauthAutoCodeKind {
-			if err := retainAutoCIMD(ctx, tx, step.observation, now, time.Unix(expires, 0)); err != nil {
-				return err
-			}
+		if err := o.saveFlowRecordUntil(ctx, tx, owner, codeKind, result.Code, expires, code); err != nil {
+			return err
 		}
-		return o.saveFlowRecordUntil(ctx, tx, owner, codeKind, result.Code, expires, code)
+		if codeKind == oauthAutoCodeKind {
+			return retainAutoCIMDArtifact(ctx, tx, step.observation, codeKind, digest(result.Code), now, time.Unix(expires, 0))
+		}
+		return nil
 	})
 	if err != nil {
 		return IncomingOAuthDecision{}, err

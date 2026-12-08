@@ -93,7 +93,26 @@ func (o *IncomingOAuth) writeOAuth(ctx context.Context, work func(*sql.Tx, *auto
 	if err != nil {
 		return err
 	}
-	return o.core.write(ctx, func(tx *sql.Tx) error { return work(tx, &step) })
+	err = o.core.write(ctx, func(tx *sql.Tx) error {
+		if err := work(tx, &step); err != nil {
+			return err
+		}
+		return releaseAutoCIMDAdmission(ctx, tx, step.observation, time.Now())
+	})
+	if err != nil && ctx.Err() == nil {
+		// The operation may have lost its grant or session while loading.
+		// Its rollback cannot release a separately committed admission.
+		_ = o.core.write(ctx, func(tx *sql.Tx) error {
+			if err := checkAutoCIMDOwner(ctx, tx, lease.identity.owner); err != nil {
+				return err
+			}
+			if _, _, err := lockAutoCIMD(ctx, tx); err != nil {
+				return err
+			}
+			return releaseAutoCIMDAdmission(ctx, tx, step.observation, time.Now())
+		})
+	}
+	return err
 }
 
 // bindAutoOAuth is called only after the operation's credentials, owner and

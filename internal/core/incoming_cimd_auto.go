@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"path"
 	"slices"
@@ -17,19 +18,20 @@ import (
 )
 
 const (
-	autoCIMDConfig        = "incoming-cimd-automatic"
-	autoCIMDProfiles      = 256
-	autoCIMDOwnerProfiles = 16
-	autoCIMDConcurrent    = 4
-	autoCIMDGlobalStarts  = 30
-	autoCIMDDomainStarts  = 8
-	autoCIMDOwnerStarts   = 8
-	autoCIMDStartWindow   = time.Minute
-	autoCIMDLeaseTTL      = 8 * time.Second
-	autoCIMDRetryDelay    = 2 * time.Second
-	autoCIMDAdmissionTTL  = 30 * time.Second
-	autoCIMDMaxFreshness  = time.Hour
-	autoCIMDMaxHold       = 30 * 24 * time.Hour
+	autoCIMDConfig         = "incoming-cimd-automatic"
+	autoCIMDArtifactSchema = "schema-auto-cimd-artifact-holds"
+	autoCIMDProfiles       = 256
+	autoCIMDOwnerProfiles  = 16
+	autoCIMDConcurrent     = 4
+	autoCIMDGlobalStarts   = 30
+	autoCIMDDomainStarts   = 8
+	autoCIMDOwnerStarts    = 8
+	autoCIMDStartWindow    = time.Minute
+	autoCIMDLeaseTTL       = 8 * time.Second
+	autoCIMDRetryDelay     = 2 * time.Second
+	autoCIMDAdmissionTTL   = 30 * time.Second
+	autoCIMDMaxFreshness   = time.Hour
+	autoCIMDMaxHold        = 30 * 24 * time.Hour
 )
 
 var ErrIncomingAutoCIMDBusy = errors.New("повторите проверку CIMD позже")
@@ -64,11 +66,12 @@ type IncomingAutoCIMDResult struct {
 // The final OAuth transaction must revalidate it and extend the owner's hold
 // to the actual expiration of the new flow, code, bearer or family.
 type IncomingAutoCIMDObservation struct {
-	Profile    IncomingAutoCIMDProfile
-	Generation string
-	identity   autoCIMDIdentity
-	revision   string
-	until      time.Time
+	Profile          IncomingAutoCIMDProfile
+	Generation       string
+	identity         autoCIMDIdentity
+	revision         string
+	until            time.Time
+	admissionExpires int64
 }
 
 // IncomingAutoCIMDLease is an authorization for one out-of-transaction fetch.
@@ -97,6 +100,7 @@ type autoCIMDState struct {
 	Snapshot    *IncomingAutoCIMDProfile `json:"snapshot,omitempty"`
 	FreshUntil  int64                    `json:"fresh_until,omitempty"`
 	Lease       string                   `json:"lease,omitempty"`
+	LeaseOwner  string                   `json:"lease_owner,omitempty"`
 	RetryAt     int64                    `json:"retry_at,omitempty"`
 }
 
@@ -118,16 +122,44 @@ func prepareAutoCIMDSchema(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, "UPDATE bridge_config SET value=value WHERE id='schema'"); err != nil {
 		return err
 	}
+	var version string
+	err := tx.QueryRowContext(ctx, "SELECT value FROM bridge_config WHERE id=$1", autoCIMDArtifactSchema).Scan(&version)
+	if !errors.Is(err, sql.ErrNoRows) {
+		if err != nil {
+			return err
+		}
+		if version != "1" {
+			return fmt.Errorf("unsupported auto CIMD hold schema %q", version)
+		}
+		// An older transfer utility could copy the marker but omit this
+		// table. Reject the incomplete target at startup without running DDL.
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM bridge_auto_cimd_artifact_holds WHERE FALSE)").Scan(&exists); err != nil {
+			return fmt.Errorf("incomplete auto CIMD hold schema: %w", err)
+		}
+		return nil
+	}
 	for _, query := range []string{
 		"CREATE TABLE IF NOT EXISTS bridge_auto_cimd (id TEXT PRIMARY KEY, issuer TEXT NOT NULL, client_id TEXT NOT NULL, state TEXT NOT NULL, generation TEXT NOT NULL, touched BIGINT NOT NULL, lease_until BIGINT NOT NULL)",
 		"CREATE TABLE IF NOT EXISTS bridge_auto_cimd_holds (owner TEXT NOT NULL REFERENCES bridge_accounts(id) ON DELETE CASCADE, profile TEXT NOT NULL REFERENCES bridge_auto_cimd(id) ON DELETE CASCADE, expires BIGINT NOT NULL, PRIMARY KEY(owner,profile))",
 		"CREATE INDEX IF NOT EXISTS bridge_auto_cimd_holds_profile ON bridge_auto_cimd_holds(profile,expires)",
+		"CREATE TABLE IF NOT EXISTS bridge_auto_cimd_artifact_holds (owner TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, profile TEXT NOT NULL REFERENCES bridge_auto_cimd(id) ON DELETE CASCADE, expires BIGINT NOT NULL, PRIMARY KEY(owner,kind,id), FOREIGN KEY(owner,kind,id) REFERENCES bridge_records(owner,kind,id) ON DELETE CASCADE)",
+		"CREATE INDEX IF NOT EXISTS bridge_auto_cimd_artifact_holds_profile ON bridge_auto_cimd_artifact_holds(profile,expires)",
 	} {
 		if _, err := tx.ExecContext(ctx, query); err != nil {
 			return err
 		}
 	}
-	return nil
+	// Legacy experimental aggregate holds cannot identify which artifact
+	// is still alive. Revoke that unpublished state and its leases together.
+	if _, err := tx.ExecContext(ctx, "DELETE FROM bridge_auto_cimd"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM bridge_config WHERE id=$1", autoCIMDConfig); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO bridge_config(id,value) VALUES ($1,'1')", autoCIMDArtifactSchema)
+	return err
 }
 
 func lockAutoCIMD(ctx context.Context, tx *sql.Tx) (autoCIMDControl, incomingCIMDCatalogState, error) {
@@ -292,10 +324,15 @@ func checkAutoCIMDHolds(ctx context.Context, tx *sql.Tx, id autoCIMDIdentity, no
 	if _, err := tx.ExecContext(ctx, "DELETE FROM bridge_auto_cimd_holds WHERE owner=$1 AND expires<=$2", id.owner, now.UnixNano()); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM bridge_auto_cimd_artifact_holds WHERE owner=$1 AND expires<=$2", id.owner, now.UnixNano()); err != nil {
+		return err
+	}
 	var count int
 	var held bool
-	err := tx.QueryRowContext(ctx, `SELECT count(*), EXISTS(SELECT 1 FROM bridge_auto_cimd_holds
-		WHERE owner=$1 AND profile=$2) FROM bridge_auto_cimd_holds WHERE owner=$1`,
+	err := tx.QueryRowContext(ctx, `WITH held AS (
+		SELECT profile FROM bridge_auto_cimd_holds WHERE owner=$1
+		UNION SELECT profile FROM bridge_auto_cimd_artifact_holds WHERE owner=$1
+	) SELECT count(*), EXISTS(SELECT 1 FROM held WHERE profile=$2) FROM held`,
 		id.owner, id.key()).Scan(&count, &held)
 	if err == nil && !held && count >= autoCIMDOwnerProfiles {
 		return ErrIncomingAutoCIMDBusy
@@ -310,20 +347,56 @@ func saveAutoCIMDHold(ctx context.Context, tx *sql.Tx, id autoCIMDIdentity, unti
 	return err
 }
 
-// retainAutoCIMD runs after lockAutoCIMD and the final admission/account
-// checks in the OAuth writer transaction. It keeps existing longer holds.
+// retainAutoCIMD protects an accepted observation while its caller prepares
+// the OAuth transaction. Durable flow and grant holds are separate.
 func retainAutoCIMD(ctx context.Context, tx *sql.Tx, observation IncomingAutoCIMDObservation, now, until time.Time) error {
-	id := observation.identity
-	if err := checkAutoCIMDObservation(ctx, tx, observation, now); err != nil {
+	if !now.Before(until) || until.After(now.Add(autoCIMDAdmissionTTL)) {
+		return ErrInvalid
+	}
+	if err := verifyAutoCIMDRetention(ctx, tx, observation, now); err != nil {
 		return err
 	}
+	return saveAutoCIMDHold(ctx, tx, observation.identity, until)
+}
+
+// retainAutoCIMDArtifact is called under the catalog lock after the record
+// exists in the same writer transaction. Deleting it also deletes its hold.
+func retainAutoCIMDArtifact(ctx context.Context, tx *sql.Tx, observation IncomingAutoCIMDObservation, kind, recordID string, now, until time.Time) error {
 	if !now.Before(until) || until.After(now.Add(autoCIMDMaxHold)) {
 		return ErrInvalid
 	}
-	if err := checkAutoCIMDHolds(ctx, tx, id, now); err != nil {
+	if err := verifyAutoCIMDRetention(ctx, tx, observation, now); err != nil {
 		return err
 	}
-	return saveAutoCIMDHold(ctx, tx, id, until)
+	id := observation.identity
+	_, err := tx.ExecContext(ctx, `INSERT INTO bridge_auto_cimd_artifact_holds(owner,kind,id,profile,expires) VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT(owner,kind,id) DO UPDATE SET expires=excluded.expires`, id.owner, kind, recordID, id.key(), until.UnixNano())
+	return err
+}
+
+func verifyAutoCIMDRetention(ctx context.Context, tx *sql.Tx, observation IncomingAutoCIMDObservation, now time.Time) error {
+	if err := checkAutoCIMDObservation(ctx, tx, observation, now); err != nil {
+		return err
+	}
+	return checkAutoCIMDHolds(ctx, tx, observation.identity, now)
+}
+
+// releaseAutoCIMDAdmission runs under the owner and catalog locks. A cached
+// observation has no reservation to release. Preserve a replacement lease
+// or a hold extended by another operation.
+func releaseAutoCIMDAdmission(ctx context.Context, tx *sql.Tx, observation IncomingAutoCIMDObservation, now time.Time) error {
+	if observation.admissionExpires == 0 {
+		return nil
+	}
+	id := observation.identity
+	state, err := readAutoCIMD(ctx, tx, id)
+	if err != nil || state.Revision != observation.revision ||
+		state.LeaseOwner == id.owner && state.LeaseUntil > now.UnixNano() {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "DELETE FROM bridge_auto_cimd_holds WHERE owner=$1 AND profile=$2 AND expires=$3",
+		id.owner, id.key(), observation.admissionExpires)
+	return err
 }
 
 func checkAutoCIMDObservation(ctx context.Context, tx *sql.Tx, observation IncomingAutoCIMDObservation, now time.Time) error {
@@ -350,6 +423,7 @@ func makeAutoCIMDRoom(ctx context.Context, tx *sql.Tx, now time.Time) error {
 	err := tx.QueryRowContext(ctx, `DELETE FROM bridge_auto_cimd WHERE id=(
 		SELECT p.id FROM bridge_auto_cimd p WHERE p.lease_until<=$1 AND NOT EXISTS
 		(SELECT 1 FROM bridge_auto_cimd_holds h WHERE h.profile=p.id AND h.expires>$1)
+		AND NOT EXISTS (SELECT 1 FROM bridge_auto_cimd_artifact_holds h WHERE h.profile=p.id AND h.expires>$1)
 		ORDER BY p.touched,p.id LIMIT 1) RETURNING id`, now.UnixNano()).Scan(&evicted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrIncomingAutoCIMDBusy
@@ -378,7 +452,7 @@ func (c *autoCIMDControl) allowStart(domain, owner string, now time.Time) bool {
 }
 
 func observeAutoCIMD(id autoCIMDIdentity, s autoCIMDState, p IncomingAutoCIMDProfile, until time.Time) IncomingAutoCIMDObservation {
-	return IncomingAutoCIMDObservation{p, s.Generation, id, s.Revision, until}
+	return IncomingAutoCIMDObservation{Profile: p, Generation: s.Generation, identity: id, revision: s.Revision, until: until}
 }
 
 // BeginIncomingAutoCIMD is for a caller that has already verified the full
@@ -448,7 +522,7 @@ func (o *IncomingOAuth) admitAutoCIMD(ctx context.Context, tx *sql.Tx, control a
 		}
 		state.Revision = random()
 	}
-	state.Lease = random()
+	state.Lease, state.LeaseOwner = random(), id.owner
 	state.LeaseUntil = now.Add(autoCIMDLeaseTTL).UnixNano()
 	control.Starts = append(control.Starts, autoCIMDStart{state.Lease, domain, id.owner, now.UnixNano(), state.LeaseUntil})
 	if err := writeAutoCIMD(ctx, tx, id, state, now); err != nil {
@@ -516,7 +590,7 @@ func (o *IncomingOAuth) completeIncomingAutoCIMD(ctx context.Context, lease *Inc
 			}
 		}
 		previous := state.Generation
-		state.Lease, state.LeaseUntil = "", 0
+		state.Lease, state.LeaseOwner, state.LeaseUntil = "", "", 0
 		switch result.Failure {
 		case IncomingAutoCIMDTransient:
 			state.RetryAt = now.Add(autoCIMDRetryDelay).UnixNano()
@@ -544,6 +618,9 @@ func (o *IncomingOAuth) completeIncomingAutoCIMD(ctx context.Context, lease *Inc
 			if _, err := tx.ExecContext(ctx, "DELETE FROM bridge_auto_cimd_holds WHERE profile=$1", id.key()); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM bridge_auto_cimd_artifact_holds WHERE profile=$1", id.key()); err != nil {
+				return err
+			}
 		}
 		if err := writeAutoCIMD(ctx, tx, id, state, now); err != nil {
 			return err
@@ -568,7 +645,9 @@ func (o *IncomingOAuth) completeIncomingAutoCIMD(ctx context.Context, lease *Inc
 			until = time.Unix(0, state.FreshUntil)
 		}
 		observation = observeAutoCIMD(id, state, result.Profile, until)
-		return retainAutoCIMD(ctx, tx, observation, now, now.Add(autoCIMDAdmissionTTL))
+		admissionUntil := now.Add(autoCIMDAdmissionTTL)
+		observation.admissionExpires = admissionUntil.UnixNano()
+		return retainAutoCIMD(ctx, tx, observation, now, admissionUntil)
 	})
 	if err != nil {
 		return IncomingAutoCIMDObservation{}, err

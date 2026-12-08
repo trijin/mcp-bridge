@@ -176,11 +176,6 @@ func (o *IncomingOAuth) redeemCode(ctx context.Context, q IncomingOAuthExchange,
 				replayExpires = min(replayExpires, pin.ExpiresAt.Unix())
 			}
 		}
-		if automatic {
-			if err := retainAutoCIMD(ctx, tx, step.observation, now, time.Unix(replayExpires, 0)); err != nil {
-				return err
-			}
-		}
 		// Preserve the bindings for replay detection while issued tokens can
 		// still be used.
 		_, err = tx.ExecContext(ctx, "UPDATE bridge_tickets SET expires=$1 WHERE digest=$2", replayExpires, codeID)
@@ -189,6 +184,17 @@ func (o *IncomingOAuth) redeemCode(ctx context.Context, q IncomingOAuthExchange,
 		}
 		if err := o.core.store(ctx, tx, owner, "grant", grant.ID, "", grant); err != nil {
 			return err
+		}
+		if automatic {
+			// A redeemed code is kept for replay detection. Its grant now
+			// holds the profile, so the code must stop holding it separately.
+			if err := retainAutoCIMDArtifact(ctx, tx, step.observation, "grant", grant.ID, now, time.Unix(replayExpires, 0)); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM bridge_auto_cimd_artifact_holds WHERE owner=$1 AND kind=$2 AND id=$3",
+				owner, kind, codeID); err != nil {
+				return err
+			}
 		}
 		result.IncomingOAuthToken, err = o.issueIncomingAccess(ctx, tx, owner, grant.ID, record.Resource, accessExpires, binding)
 		if err != nil {
@@ -253,6 +259,10 @@ func incomingOAuthLinkMatches(grant Grant, id, route string) bool {
 // RevokeIncomingOAuthGrant permanently removes the owner's OAuth authorization.
 func (s *Core) RevokeIncomingOAuthGrant(ctx context.Context, owner, id string) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
+		var lockedOwner string
+		if err := tx.QueryRowContext(ctx, "UPDATE bridge_accounts SET blocked=blocked WHERE id=$1 RETURNING id", owner).Scan(&lockedOwner); err != nil {
+			return missing(err)
+		}
 		grant, err := s.lockGrant(ctx, tx, owner, id)
 		if err != nil {
 			return err
