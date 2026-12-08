@@ -173,7 +173,11 @@ func openSession(ctx context.Context, client *http.Client, u Upstream, mc *mcp.C
 	default:
 		return nil, errUpstream
 	}
-	session, err := connectTransport(&mcp.SSEClientTransport{Endpoint: u.URL, HTTPClient: &c, MaxEventSize: maxResponseSize}, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+	var transport mcp.Transport = &mcp.SSEClientTransport{Endpoint: u.URL, HTTPClient: &c, MaxEventSize: maxResponseSize}
+	if u.Transport == "sse" && responses != nil && responses.legacy != nil {
+		transport = legacyFormTransport{endpoint: origin, client: &c}
+	}
+	session, err := connectTransport(transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
 	if err != nil {
 		return nil, upstreamFailure(err, reportNetworkDenial)
 	}

@@ -33,10 +33,13 @@ type legacyWire struct {
 	closed                              chan struct{}
 	callbackID, callbackParams, version string
 	beforeForm, beforeAck               <-chan struct{}
+	ackCancelled                        chan struct{}
 	extra                               chan string
 	ordinary                            bool
 	redirectGET, redirectReply          bool
 	callbackAtInitialize                bool
+	fragmentEvents                      bool
+	responseID                          func(string, json.RawMessage) string
 }
 
 func newLegacyWire(t *testing.T) *legacyWire {
@@ -73,7 +76,14 @@ func (l *legacyWire) handler(t *testing.T) http.HandlerFunc {
 			for {
 				select {
 				case data := <-s.events:
-					fmt.Fprintf(w, "event: message\ndata: %s\n\n", data)
+					if l.fragmentEvents {
+						first, rest, _ := strings.Cut(data, ",")
+						fmt.Fprint(w, ": keepalive\r\nda")
+						w.(http.Flusher).Flush()
+						fmt.Fprintf(w, "ta: %s,\rdata: %s\r\r", first, rest)
+					} else {
+						fmt.Fprintf(w, "event: message\ndata: %s\n\n", data)
+					}
 					w.(http.Flusher).Flush()
 				case data := <-l.extra:
 					if data == "" {
@@ -105,12 +115,16 @@ func (l *legacyWire) handler(t *testing.T) http.HandlerFunc {
 			return
 		}
 		l.seen <- legacyWireEvent{index, msg.Method, msg.ID, msg.Result, msg.Params}
+		responseID := string(msg.ID)
+		if l.responseID != nil {
+			responseID = l.responseID(msg.Method, msg.ID)
+		}
 		switch msg.Method {
 		case "initialize":
 			if l.callbackAtInitialize {
 				s.events <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"elicitation/create","params":%s}`, l.callbackID, l.callbackParams)
 			}
-			s.events <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":%q,"serverInfo":{"name":"test","version":"1"},"capabilities":{"tools":{}}}}`, msg.ID, l.version)
+			s.events <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":%q,"serverInfo":{"name":"test","version":"1"},"capabilities":{"tools":{}}}}`, responseID, l.version)
 		case "tools/call":
 			l.calls.Add(1)
 			s.toolID.Store(string(msg.ID))
@@ -124,7 +138,7 @@ func (l *legacyWire) handler(t *testing.T) http.HandlerFunc {
 				}
 			}
 			if l.ordinary {
-				s.events <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, msg.ID, legacyTestToolResult)
+				s.events <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, responseID, legacyTestToolResult)
 			} else {
 				s.events <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"elicitation/create","params":%s}`, l.callbackID, l.callbackParams)
 			}
@@ -140,6 +154,9 @@ func (l *legacyWire) handler(t *testing.T) http.HandlerFunc {
 				select {
 				case <-l.beforeAck:
 				case <-r.Context().Done():
+					if l.ackCancelled != nil {
+						close(l.ackCancelled)
+					}
 					return
 				}
 			}
@@ -217,6 +234,7 @@ func receiveLegacy[T any](t *testing.T, c <-chan T) T {
 
 func TestIncomingLegacyToolFormWire(t *testing.T) {
 	l := newLegacyWire(t)
+	l.fragmentEvents = true
 	l.callbackParams = `{"mode":"f\u006frm",` + strings.TrimPrefix(l.callbackParams, "{")
 	ack := make(chan struct{})
 	l.beforeAck = ack
@@ -294,6 +312,35 @@ func TestIncomingLegacyToolFormWire(t *testing.T) {
 	entries, err := f.db.DebugEntries(t.Context(), f.owner, f.source.ID)
 	if err != nil || len(entries) != 0 {
 		t.Fatal("interactive call appeared in debug history")
+	}
+}
+
+func TestIncomingLegacyToolFormStrictResponseID(t *testing.T) {
+	for _, invalidAt := range []string{"initialize", "tools/call"} {
+		t.Run(invalidAt, func(t *testing.T) {
+			l := newLegacyWire(t)
+			l.ordinary = true
+			l.responseID = func(method string, id json.RawMessage) string {
+				if method == invalidAt {
+					return string(id) + ".0"
+				}
+				return string(id)
+			}
+			f := legacyFixture(t, l, nil)
+			c := legacyClient(t, f, f.token)
+			result, err := c.CallTool(t.Context(), &mcp.CallToolParams{Name: f.alias})
+			if err == nil && (result == nil || !result.IsError) {
+				t.Fatalf("expected upstream failure, got %v", result)
+			}
+			receiveLegacy(t, l.closed)
+			var want int64
+			if invalidAt == "tools/call" {
+				want = 1
+			}
+			if l.gets.Load() != 1 || l.calls.Load() != want || l.replies.Load() != 0 {
+				t.Fatalf("unexpected wire traffic: GET=%d tool=%d reply=%d", l.gets.Load(), l.calls.Load(), l.replies.Load())
+			}
+		})
 	}
 }
 
@@ -488,30 +535,41 @@ func TestIncomingLegacyToolFormFirstDisconnect(t *testing.T) {
 }
 
 func TestIncomingLegacyToolFormSecondDisconnect(t *testing.T) {
-	l := newLegacyWire(t)
-	l.beforeAck = make(chan struct{})
-	f := legacyFixture(t, l, nil)
-	c := legacyClient(t, f, f.token)
-	continuation := legacyOpen(t, f, c)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	finished := make(chan error, 1)
-	go func() {
-		_, err := c.CallTool(ctx, continuation)
-		finished <- err
-	}()
-	for {
-		if receiveLegacy(t, l.seen).method == "" {
-			break
-		}
-	}
-	cancel()
-	if err := receiveLegacy(t, finished); err == nil {
-		t.Fatal("call succeeded without callback POST confirmation")
-	}
-	receiveLegacy(t, l.closed)
-	if _, err := c.CallTool(t.Context(), continuation); err == nil || l.replies.Load() != 1 {
-		t.Fatal("cancelled continuation caused another callback response")
+	for _, origin := range []string{"client", "upstream"} {
+		t.Run(origin, func(t *testing.T) {
+			l := newLegacyWire(t)
+			l.beforeAck = make(chan struct{})
+			l.ackCancelled = make(chan struct{})
+			f := legacyFixture(t, l, nil)
+			c := legacyClient(t, f, f.token)
+			continuation := legacyOpen(t, f, c)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			finished := make(chan error, 1)
+			go func() {
+				_, err := c.CallTool(ctx, continuation)
+				finished <- err
+			}()
+			for receiveLegacy(t, l.seen).method != "" {
+			}
+			if origin == "client" {
+				cancel()
+			} else {
+				select {
+				case l.extra <- "":
+				case <-time.After(5 * time.Second):
+					t.Fatal("upstream SSE closed before the test disconnected it")
+				}
+			}
+			if err := receiveLegacy(t, finished); err == nil {
+				t.Fatal("call succeeded without callback POST confirmation")
+			}
+			receiveLegacy(t, l.ackCancelled)
+			receiveLegacy(t, l.closed)
+			if _, err := c.CallTool(t.Context(), continuation); err == nil || l.replies.Load() != 1 {
+				t.Fatal("cancelled continuation caused another callback response")
+			}
+		})
 	}
 }
 
