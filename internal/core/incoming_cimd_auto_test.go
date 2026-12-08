@@ -331,6 +331,91 @@ func TestIncomingAutoCIMDOlderSchemaUpgrade(t *testing.T) {
 	})
 }
 
+func TestIncomingAutoCIMDDefaultKeepsManual(t *testing.T) {
+	testAutoCIMD(t, func(f autoCIMDFixture) {
+		t, ctx := f.t, f.ctx
+		pin, err := f.first.core.ObserveIncomingCIMD(ctx, autoTestOrigin, autoTestID)
+		checkAccountErr(t, err, nil)
+		approved, err := f.first.core.ApproveIncomingCIMD(ctx, pin, IncomingCIMDPin{
+			Origin: autoTestOrigin, ClientID: autoTestID, ClientName: "Existing pin",
+			RedirectURIs: []string{autoTestCallback}, ExpiresAt: time.Now().Add(time.Hour),
+		})
+		checkAccountErr(t, err, nil)
+		load := func(context.Context, string) IncomingAutoCIMDResult {
+			t.Error("initialization or discovery invoked the loader")
+			return IncomingAutoCIMDResult{Failure: IncomingAutoCIMDTransient}
+		}
+		clients := oauthTestClients()
+		oauth, err := f.first.core.NewIncomingOAuthWithAutoCIMD(autoTestOrigin, clients, load)
+		checkAccountErr(t, err, nil)
+		session := oauthTestSession(t, f.first.core, "a")
+		issue := func(request IncomingOAuthRequest) IncomingOAuthToken {
+			t.Helper()
+			request.Resource = autoTestOrigin + "/mcp"
+			handle, err := oauth.BeginConsent(ctx, session, request)
+			checkAccountErr(t, err, nil)
+			decision, err := oauth.DecideConsent(ctx, session, handle, true, &Policy{})
+			checkAccountErr(t, err, nil)
+			token, err := oauth.RedeemCode(ctx, IncomingOAuthExchange{
+				ClientID: request.ClientID, RedirectURI: request.RedirectURI,
+				Resource: request.Resource, Code: decision.Code, Verifier: oauthTestVerifier,
+			})
+			checkAccountErr(t, err, nil)
+			return token
+		}
+		static := issue(oauthTestRequest())
+		manualRequest := oauthTestRequest()
+		manualRequest.ClientID, manualRequest.RedirectURI, manualRequest.CIMDGeneration = autoTestID, autoTestCallback, approved.Generation
+		manual := issue(manualRequest)
+		checkAccountErr(t, f.first.core.InitializeIncomingAutoCIMD(ctx), nil)
+		if mode, err := oauth.IncomingCIMDMode(ctx); err != nil || mode != "automatic" {
+			t.Fatal("the HTTPS default was not stored", err)
+		}
+		checkAccountErr(t, f.first.core.SetIncomingAutoCIMDAsAdmin(ctx, "a", false), ErrDenied)
+		_, err = f.first.core.db.ExecContext(ctx, "UPDATE bridge_accounts SET admin=TRUE WHERE id='a'")
+		checkAccountErr(t, err, nil)
+		checkAccountErr(t, f.first.core.SetIncomingAutoCIMDAsAdmin(ctx, "a", false), nil)
+		_, err = f.second.core.db.ExecContext(ctx, "UPDATE bridge_accounts SET admin=FALSE WHERE id='a'")
+		checkAccountErr(t, err, nil)
+		checkAccountErr(t, f.first.core.SetIncomingAutoCIMDAsAdmin(ctx, "a", true), ErrDenied)
+		_, err = f.second.core.db.ExecContext(ctx, "UPDATE bridge_accounts SET admin=TRUE,blocked=TRUE WHERE id='a'")
+		checkAccountErr(t, err, nil)
+		checkAccountErr(t, f.first.core.SetIncomingAutoCIMDAsAdmin(ctx, "a", true), ErrDenied)
+		_, err = f.second.core.db.ExecContext(ctx, "UPDATE bridge_accounts SET blocked=FALSE WHERE id='a'")
+		checkAccountErr(t, err, nil)
+		restarted, err := Open(ctx, f.cfg)
+		checkAccountErr(t, err, nil)
+		defer restarted.Close()
+		checkAccountErr(t, restarted.InitializeIncomingAutoCIMD(ctx), nil)
+		oauth, err = restarted.NewIncomingOAuthWithAutoCIMD(autoTestOrigin, clients, load)
+		checkAccountErr(t, err, nil)
+		if mode, err := oauth.IncomingCIMDMode(ctx); err != nil || mode != "manual" {
+			t.Fatal("restart overrode manual mode", err)
+		}
+		pin, err = restarted.ObserveIncomingCIMD(ctx, autoTestOrigin, autoTestID)
+		checkAccountErr(t, err, nil)
+		if !sameIncomingCIMDPin(pin.Pin, approved) {
+			t.Fatal("mode initialization changed an existing manual pin")
+		}
+		for _, token := range []IncomingOAuthToken{static, manual} {
+			owner, _, err := oauth.ResolveAccess(ctx, "", token.AccessToken)
+			checkAccountErr(t, err, nil)
+			if owner != "a" {
+				t.Fatal("existing credential resolved for a different owner")
+			}
+		}
+		checkAccountErr(t, restarted.RevokeIncomingCIMD(ctx, pin), nil)
+		manualOnly, err := restarted.NewIncomingOAuthWithAutoCIMD(autoTestOrigin, nil, load)
+		checkAccountErr(t, err, nil)
+		if static, cimd, refresh := manualOnly.IncomingOAuthModes(ctx); static || !cimd || !refresh {
+			t.Fatal("configured manual capabilities changed with an empty client catalog")
+		}
+		if _, ok := restarted.IncomingOAuthResource(ctx, manualOnly, "/mcp"); !ok {
+			t.Fatal("discovery disappeared when the last pin was removed")
+		}
+	})
+}
+
 func TestIncomingAutoCIMDConcurrentPostgresStartup(t *testing.T) {
 	cfg := storageConfig(t, "postgres")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

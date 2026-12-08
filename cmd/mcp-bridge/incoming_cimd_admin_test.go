@@ -77,7 +77,7 @@ func testAppIncomingCIMDAdmin(t *testing.T, driver string) {
 	app := httptest.NewUnstartedServer(nil)
 	base := "https://" + app.Listener.Addr().String()
 	cfg := config{PublicBaseURL: base}
-	backend, err := newCoreBackend(cfg, db)
+	backend, err := newCoreBackendWithIncomingCIMD(cfg, db, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

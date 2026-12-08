@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -140,11 +141,14 @@ func serve(ctx context.Context, cfg config, db *core.Core) error {
 }
 
 func newCoreBackend(cfg config, db *core.Core) (gateway.CoreBackend, error) {
-	return newCoreBackendWithIncomingCIMD(cfg, db, nil)
+	var client *http.Client
+	if strings.HasPrefix(cfg.PublicBaseURL, "https://") {
+		client = gateway.NewIncomingCIMDHTTPClient()
+	}
+	return newCoreBackendWithIncomingCIMD(cfg, db, client)
 }
 
-// A caller must explicitly supply the isolated CIMD client and enable the
-// persisted mode. The production constructor keeps the published catalog.
+// The HTTPS constructor and integration fixtures supply the isolated loader.
 func newCoreBackendWithIncomingCIMD(cfg config, db *core.Core, client *http.Client) (gateway.CoreBackend, error) {
 	backend := gateway.CoreBackend{DB: db, OutboundCIMD: newOutboundCIMD(cfg.PublicBaseURL)}
 	if strings.HasPrefix(cfg.PublicBaseURL, "https://") || len(cfg.IncomingOAuthClients) != 0 || client != nil {
@@ -162,6 +166,11 @@ func newCoreBackendWithIncomingCIMD(cfg config, db *core.Core, client *http.Clie
 		defer cancel()
 		if err := oauth.CheckCIMDCatalog(ctx); err != nil {
 			return backend, errors.New("invalid or conflicting incoming OAuth CIMD catalog")
+		}
+		if client != nil {
+			if err := db.InitializeIncomingAutoCIMD(ctx); err != nil {
+				return backend, fmt.Errorf("initialize incoming OAuth CIMD mode: %w", err)
+			}
 		}
 		backend.IncomingOAuth = oauth
 	}

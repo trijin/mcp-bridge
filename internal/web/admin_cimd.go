@@ -31,6 +31,7 @@ type cimdPinRow struct {
 
 type adminCIMDData struct {
 	Origin, Notice, Confirmation string
+	Mode                         string
 	Enabled, HTTPS               bool
 	Preview                      *core.IncomingCIMDPin
 	Pins                         []cimdPinRow
@@ -45,6 +46,8 @@ func (a *App) adminCIMDPage(w http.ResponseWriter, r *http.Request, account core
 		data.Notice = "Закрепление проверено."
 	case "revoke":
 		data.Notice = "Закрепление отозвано."
+	case "mode":
+		data.Notice = "Режим CIMD сохранён."
 	}
 	a.renderAdminCIMD(w, r, account, http.StatusOK, "", data)
 }
@@ -54,6 +57,12 @@ func (a *App) renderAdminCIMD(w http.ResponseWriter, r *http.Request, account co
 	data.HTTPS = a.secure
 	data.Enabled = a.config.IncomingCIMD != nil && a.authorizeSeal != nil
 	if data.Enabled {
+		mode, err := a.config.IncomingOAuth.IncomingCIMDMode(r.Context())
+		if err != nil {
+			a.fail(w, r, err)
+			return
+		}
+		data.Mode = mode
 		pins, err := a.db.ListIncomingCIMD(r.Context(), data.Origin)
 		if err != nil {
 			a.fail(w, r, err)
@@ -84,6 +93,25 @@ func (a *App) adminCIMDAction(w http.ResponseWriter, r *http.Request, account co
 	action := r.PostForm.Get("action")
 	var err error
 	switch action {
+	case "mode":
+		mode, modeErr := a.config.IncomingOAuth.IncomingCIMDMode(ctx)
+		switch {
+		case modeErr != nil:
+			err = modeErr
+		case mode == "":
+			err = core.ErrDenied
+		case len(r.PostForm["mode"]) != 1 || len(r.PostForm["action"]) != 1 || len(r.PostForm["csrf"]) != 1 || len(r.PostForm) != 3:
+			err = core.ErrInvalid
+		default:
+			switch r.PostForm.Get("mode") {
+			case "automatic":
+				err = a.db.SetIncomingAutoCIMDAsAdmin(ctx, account.ID, true)
+			case "manual":
+				err = a.db.SetIncomingAutoCIMDAsAdmin(ctx, account.ID, false)
+			default:
+				err = core.ErrInvalid
+			}
+		}
 	case "check":
 		var redirects []string
 		for line := range strings.SplitSeq(r.PostForm.Get("redirects"), "\n") {

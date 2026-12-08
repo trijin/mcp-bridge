@@ -94,23 +94,45 @@ func TestAppIncomingOAuthAutomaticCIMD(t *testing.T) {
 			names := smokeCatalog(t, oauthAppSession(t, app, "/mcp", manual.Secret), 2)
 
 			browser := oauthAppBrowser(t, app)
-			browser.request(http.MethodGet, "/oauth/token", nil, http.StatusNotFound)
-			must(db.SetIncomingAutoCIMD(ctx, true))
-			// A persisted automatic setting alone cannot activate the
-			// production constructor or publish automatic discovery.
+			browser.request(http.MethodGet, "/oauth/token", nil, http.StatusMethodNotAllowed)
+			const metadataPath = "/.well-known/oauth-authorization-server"
+			expectedMetadata := browser.get(metadataPath)
+			if !strings.Contains(expectedMetadata, `"client_id_metadata_document_supported":true`) {
+				t.Fatal("empty automatic mode failed to advertise CIMD")
+			}
 			published, err := newCoreBackend(config{PublicBaseURL: base}, db)
 			must(err)
 			publishedHandler, err := newHTTPHandler(base, published, published.Refresh, ctx)
 			must(err)
-			for _, path := range []string{"/oauth/authorize", autoAppContinue, "/oauth/token", "/.well-known/oauth-authorization-server"} {
-				w := httptest.NewRecorder()
-				publishedHandler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, base+path, nil))
-				if w.Code != http.StatusNotFound {
-					t.Fatalf("published constructor exposed %s", path)
-				}
+			w := httptest.NewRecorder()
+			publishedHandler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, base+metadataPath, nil))
+			if w.Code != http.StatusOK || w.Body.String() != expectedMetadata {
+				t.Fatal("published HTTPS constructor has different discovery")
 			}
-			for _, path := range []string{"/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource" + linkPath} {
-				browser.request(http.MethodGet, path, nil, http.StatusNotFound)
+			plain, err := newCoreBackend(config{PublicBaseURL: "http://bridge.example"}, db)
+			must(err)
+			if plain.IncomingOAuth != nil {
+				t.Fatal("HTTP enabled incoming OAuth")
+			}
+			plainHandler, err := newHTTPHandler("http://bridge.example", plain, plain.Refresh, ctx)
+			must(err)
+			w = httptest.NewRecorder()
+			plainHandler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, metadataPath, nil))
+			if w.Code != http.StatusNotFound {
+				t.Fatal("HTTP published OAuth discovery")
+			}
+			publicLink, err := db.SaveGrant(ctx, owner.ID, core.Grant{Name: "Public", Kind: "link"})
+			must(err)
+			const resourceMetadata = "/.well-known/oauth-protected-resource"
+			browser.request(http.MethodGet, resourceMetadata+"/mcp/"+publicLink.Secret, nil, http.StatusNotFound)
+			metadata := map[string]string{metadataPath: expectedMetadata}
+			for _, endpoint := range []string{"/mcp", linkPath} {
+				path := resourceMetadata + endpoint
+				got := browser.get(path)
+				if !strings.Contains(got, `"resource":"`+base+endpoint+`"`) {
+					t.Fatal("discovery advertised a different resource")
+				}
+				metadata[path] = got
 			}
 			for _, path := range []string{"/oauth//authorize/continue", "/oauth/./authorize/continue", "/oauth/authorize/continue/", "/oauth/authorize/%63ontinue"} {
 				_, location := browser.request(http.MethodGet, path, nil, http.StatusNotFound)
@@ -154,7 +176,22 @@ func TestAppIncomingOAuthAutomaticCIMD(t *testing.T) {
 				wrong.Set(key, bad)
 				expectAutoOAuthToken(t, clientWithoutCookies, base, wrong, http.StatusBadRequest, "invalid_grant")
 			}
-			browser.request(http.MethodGet, "/.well-known/oauth-authorization-server", nil, http.StatusNotFound)
+			for path, want := range metadata {
+				if browser.get(path) != want {
+					t.Fatal("discovery changed after cabinet login and OAuth issuance")
+				}
+				discover, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+				must(err)
+				discover.Header.Set("Authorization", "Bearer "+pair.AccessToken)
+				discovered, err := clientWithoutCookies.Do(discover)
+				must(err)
+				discoveredBody, err := io.ReadAll(discovered.Body)
+				discovered.Body.Close()
+				must(err)
+				if discovered.StatusCode != http.StatusOK || string(discoveredBody) != want {
+					t.Fatal("discovery depended on bearer credentials")
+				}
+			}
 			if loads.Load() != 4 {
 				t.Fatal("invalid refresh proof or discovery after OAuth issuance reached the loader")
 			}
@@ -191,6 +228,48 @@ func TestAppIncomingOAuthAutomaticCIMD(t *testing.T) {
 			result, err := rotatedSession.CallTool(ctx, &mcp.CallToolParams{Name: names[0].Name})
 			if (err == nil && !result.IsError) || calls.Load() != before || loads.Load() != 8 {
 				t.Fatal("terminal client failure did not revoke the generation")
+			}
+			if browser.get(metadataPath) != expectedMetadata {
+				t.Fatal("discovery changed after revocation")
+			}
+			pin, err := db.ObserveIncomingCIMD(ctx, base, autoAppClient)
+			must(err)
+			approved, err := db.ApproveIncomingCIMD(ctx, pin, core.IncomingCIMDPin{
+				Origin: base, ClientID: autoAppClient, ClientName: "Manual fixture", RedirectURIs: []string{oauthFixtureRedirect},
+				ExpiresAt: time.Now().Add(time.Hour),
+			})
+			must(err)
+			admin := browser.get("/admin/cimd")
+			if !strings.Contains(admin, `value="automatic" selected`) {
+				t.Fatal("HTTPS did not select automatic mode")
+			}
+			mode := url.Values{"action": {"mode"}, "mode": {"manual"}}
+			browser.request(http.MethodPost, "/admin/cimd", mode, http.StatusForbidden)
+			mode.Set("csrf", smokeField(t, admin, "csrf"))
+			browser.request(http.MethodPost, "/admin/cimd", mode, http.StatusSeeOther)
+			if !strings.Contains(browser.get("/admin/cimd"), `value="manual" selected`) {
+				t.Fatal("manual mode did not persist")
+			}
+			if _, _, err := backend.IncomingOAuth.ResolveAccess(ctx, link.Secret, linkPair.AccessToken); err == nil {
+				t.Fatal("switch to manual left an automatic grant active")
+			}
+			restarted, err := newCoreBackend(config{PublicBaseURL: base}, db)
+			must(err)
+			if mode, err := restarted.IncomingOAuth.IncomingCIMDMode(ctx); err != nil || mode != "manual" {
+				t.Fatal("initialization overrode the selected mode", err)
+			}
+			pin, err = db.ObserveIncomingCIMD(ctx, base, autoAppClient)
+			must(err)
+			if pin.Pin.Generation != approved.Generation || browser.get(metadataPath) != expectedMetadata || loads.Load() != 8 {
+				t.Fatal("mode switch changed a pin, discovery or outbound request count")
+			}
+			mode.Set("mode", "automatic")
+			browser.request(http.MethodPost, "/admin/cimd", mode, http.StatusSeeOther)
+			if _, _, err := backend.IncomingOAuth.ResolveAccess(ctx, link.Secret, linkPair.AccessToken); err == nil {
+				t.Fatal("returning to automatic revived an old grant")
+			}
+			if browser.get(metadataPath) != expectedMetadata || loads.Load() != 8 {
+				t.Fatal("returning to automatic changed discovery or fetched a document")
 			}
 		})
 	}

@@ -198,12 +198,41 @@ func saveAutoCIMDControl(ctx context.Context, tx *sql.Tx, control autoCIMDContro
 // SetIncomingAutoCIMD persists the internal mode. Public routing and default
 // selection are wired separately from this storage operation.
 func (s *Core) SetIncomingAutoCIMD(ctx context.Context, enabled bool) error {
+	return s.setIncomingAutoCIMD(ctx, enabled, false, "")
+}
+
+// SetIncomingAutoCIMDAsAdmin rechecks the actor under the account lock before
+// changing the instance mode or invalidating automatic grants.
+func (s *Core) SetIncomingAutoCIMDAsAdmin(ctx context.Context, actor string, enabled bool) error {
+	if actor == "" {
+		return ErrDenied
+	}
+	return s.setIncomingAutoCIMD(ctx, enabled, false, actor)
+}
+
+// InitializeIncomingAutoCIMD selects the HTTPS default on first startup.
+func (s *Core) InitializeIncomingAutoCIMD(ctx context.Context) error {
+	return s.setIncomingAutoCIMD(ctx, true, true, "")
+}
+
+func (s *Core) setIncomingAutoCIMD(ctx context.Context, enabled, initialOnly bool, actor string) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
+		if actor != "" {
+			var owner string
+			err := tx.QueryRowContext(ctx, `UPDATE bridge_accounts SET blocked=blocked
+				WHERE id=$1 AND admin=TRUE AND blocked=FALSE RETURNING id`, actor).Scan(&owner)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrDenied
+			}
+			if err != nil {
+				return err
+			}
+		}
 		control, _, err := lockAutoCIMD(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if control.Revision != "" && control.Enabled == enabled {
+		if control.Revision != "" && (initialOnly || control.Enabled == enabled) {
 			return nil
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM bridge_auto_cimd"); err != nil {

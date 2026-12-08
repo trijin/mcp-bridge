@@ -184,7 +184,7 @@ func TestAppIncomingOAuth(t *testing.T) {
 				}
 			}
 
-			disabled, err := newCoreBackend(config{PublicBaseURL: base}, db)
+			disabled, err := newCoreBackendWithIncomingCIMD(config{PublicBaseURL: base}, db, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

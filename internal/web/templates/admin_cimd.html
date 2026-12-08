@@ -10,7 +10,19 @@
   {{else if not $data.Enabled}}
   <p>Управление CIMD недоступно для этого экземпляра.</p>
   {{else}}
-  <p>Пока действует закрепление, экземпляр публично объявляет поддержку CIMD через discovery. Клиент с поддержкой CIMD может автоматически выбрать этот способ входа для защищённой MCP-ссылки.</p>
+  {{if $data.Mode}}
+  <form method="post" action="/admin/cimd" class="stack form-width">
+    {{template "csrf" .}}
+    <label>Режим CIMD
+      <select name="mode">
+        <option value="automatic"{{if eq $data.Mode "automatic"}} selected{{end}}>Автоматический</option>
+        <option value="manual"{{if eq $data.Mode "manual"}} selected{{end}}>Только одобренные клиенты</option>
+      </select>
+    </label>
+    <p>Смена режима прекращает действие автоматических разрешений CIMD.</p>
+    <button type="submit" name="action" value="mode">Сохранить режим</button>
+  </form>
+  {{end}}
   <form method="post" action="/admin/cimd" class="stack form-width">
     {{template "csrf" .}}
     <label>Точный HTTPS URL документа (client ID)<input type="url" name="client_id" required maxlength="2048" placeholder="https://client.example/oauth/client.json"></label>

@@ -66,6 +66,30 @@ func (o *IncomingOAuth) validCIMDBearer(raw string, binding incomingAccessCIMD) 
 	return pin.Generation == binding.Generation && slices.Contains(pin.RedirectURIs, binding.RedirectURI)
 }
 
+// IncomingCIMDMode reports the configured browser mode without fetching.
+// A service constructed without the isolated loader has no mode selector.
+func (o *IncomingOAuth) IncomingCIMDMode(ctx context.Context) (string, error) {
+	if o == nil || o.autoLoader == nil {
+		return "", nil
+	}
+	var raw string
+	err := o.core.db.QueryRowContext(ctx, "SELECT value FROM bridge_config WHERE id=$1", autoCIMDConfig).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var mode autoCIMDControl
+	if err := json.Unmarshal([]byte(raw), &mode); err != nil {
+		return "", err
+	}
+	if mode.Enabled {
+		return "automatic", nil
+	}
+	return "manual", nil
+}
+
 // IncomingOAuthModes reports current availability without fetching documents.
 func (o *IncomingOAuth) IncomingOAuthModes(ctx context.Context) (static, cimd, refresh bool) {
 	if o == nil {
@@ -86,6 +110,11 @@ func (o *IncomingOAuth) IncomingOAuthModes(ctx context.Context) (static, cimd, r
 				refresh = refresh || pin.Refresh
 			}
 		}
+	}
+	if mode, err := o.IncomingCIMDMode(ctx); err == nil && mode != "" {
+		// The protocol supports these capabilities in either configured
+		// mode. Individual clients still need a valid profile or pin.
+		return staticCount > 0, true, true
 	}
 	return staticCount > 0, cimd, staticCount > 0 || refresh
 }
