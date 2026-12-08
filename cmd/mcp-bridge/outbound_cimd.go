@@ -3,8 +3,8 @@ package main
 import (
 	"net/netip"
 	"net/url"
-	"strings"
 
+	"mcp-bridge/internal/core"
 	"mcp-bridge/internal/gateway"
 )
 
@@ -27,25 +27,7 @@ func publicCIMDHost(host string) bool {
 		_, special := gateway.SpecialHostRule(host)
 		return !special && ip.IsGlobalUnicast() && !ip.IsPrivate()
 	}
-	labels := strings.Split(host, ".")
-	if len(labels) < 2 || len(host) > 253 {
-		return false
-	}
-	switch labels[len(labels)-1] {
-	case "alt", "arpa", "example", "internal", "invalid", "local", "localhost", "onion", "test":
-		return false
-	}
-	for _, reserved := range []string{"example.com", "example.net", "example.org"} {
-		if host == reserved || strings.HasSuffix(host, "."+reserved) {
-			return false
-		}
-	}
-	for _, label := range labels {
-		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' || strings.ContainsRune(label, '_') {
-			return false
-		}
-	}
-	return true
+	return core.ValidPublicCIMDDNSHost(host)
 }
 
 func isOutboundCIMDPath(path string) bool { return path == gateway.OutboundCIMDPath }

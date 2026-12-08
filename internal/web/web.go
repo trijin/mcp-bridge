@@ -48,6 +48,7 @@ type page struct {
 	Title, Section, CSRF, Error               string
 	OAuthURL, OAuthHost, OAuthCallbackMessage string
 	OAuthCallbackHref                         template.HTMLAttr
+	OAuthContinue                             string
 	Account                                   core.Account
 	Data                                      any
 }
@@ -179,6 +180,10 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.incomingConsent(w, r, consentHandle)
 		return
 	}
+	if a.authorizeSeal != nil && path.Clean(r.URL.Path) == incomingAutoContinuePath {
+		a.incomingAutoContinue(w, r)
+		return
+	}
 	a.mux.ServeHTTP(w, r)
 }
 
@@ -200,6 +205,10 @@ func (a *App) ensureCSRF(w http.ResponseWriter, r *http.Request) string {
 	if existing := a.cookie(r, "bridge_csrf"); existing != "" {
 		return existing
 	}
+	return a.newCSRF(w)
+}
+
+func (a *App) newCSRF(w http.ResponseWriter) string {
 	var token [32]byte
 	rand.Read(token[:])
 	csrf := base64.RawURLEncoding.EncodeToString(token[:])

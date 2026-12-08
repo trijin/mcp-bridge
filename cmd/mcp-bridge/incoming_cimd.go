@@ -8,9 +8,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/netip"
-	"net/url"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -183,30 +180,11 @@ func loadIncomingCIMD(ctx context.Context, client *http.Client, id string) (inco
 }
 
 func validIncomingCIMDURL(value string) bool {
-	u, err := url.Parse(value)
-	if err != nil || len(value) > 2048 || u.Scheme != "https" || u.User != nil ||
-		u.Host == "" || u.Host != strings.ToLower(u.Host) || u.Host != u.Hostname() ||
-		u.Path == "" || u.Path == "/" || path.Clean(u.Path) != u.Path || u.RawPath != "" ||
-		u.RawQuery != "" || u.ForceQuery || value != u.String() || strings.ContainsAny(value, "#\\%") {
-		return false
-	}
-	if _, err := netip.ParseAddr(u.Hostname()); err == nil {
-		return false
-	}
-	_, err = canonicalOrigin("https://" + u.Host)
-	return err == nil && publicCIMDHost(u.Host)
+	return core.ValidIncomingCIMDClientURL(value)
 }
 
 func validIncomingCIMDRedirect(raw string) bool {
-	if !core.ValidIncomingOAuthRedirect(raw) {
-		return false
-	}
-	u, _ := url.Parse(raw)
-	query, err := url.QueryUnescape(u.RawQuery)
-	if err != nil || strings.ContainsAny(u.Path, "*{}") || strings.ContainsAny(query, "*{}") {
-		return false
-	}
-	return u.Scheme == "https" || ((u.Hostname() == "127.0.0.1" || u.Hostname() == "::1") && u.Port() != "")
+	return core.ValidIncomingCIMDCallback(raw)
 }
 
 type incomingCIMDResult struct {

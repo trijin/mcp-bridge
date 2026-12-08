@@ -20,7 +20,7 @@ type incomingConsentUpstream struct {
 
 type incomingConsentPage struct {
 	Action, ClientName, ClientHost, CallbackHost, LinkName, CatalogStamp string
-	Protected, All, Inactive                                             bool
+	Protected, All, Inactive, Automatic                                  bool
 	Upstreams                                                            []incomingConsentUpstream
 	Sources                                                              []grantSummary
 }
@@ -36,7 +36,7 @@ func incomingConsentHandle(r *http.Request, origin string) (string, bool) {
 }
 
 func (a *App) incomingConsent(w http.ResponseWriter, r *http.Request, handle string) {
-	if static, cimd, _ := a.config.IncomingOAuth.IncomingOAuthModes(r.Context()); !static && !cimd {
+	if !a.incomingOAuthAvailable(r) {
 		http.NotFound(w, r)
 		return
 	}
@@ -62,7 +62,15 @@ func (a *App) incomingConsent(w http.ResponseWriter, r *http.Request, handle str
 		a.fail(w, r, err)
 		return
 	}
-	data := incomingConsentPage{Action: incomingConsentPath + handle, ClientName: request.ClientName, Protected: request.LinkID != ""}
+	if request.Automatic && !a.incomingAutoAuthority(r) {
+		http.NotFound(w, r)
+		return
+	}
+	if request.Automatic && r.Method == http.MethodPost && !sameOriginAutoPost(r, oauth.Origin()) {
+		a.fail(w, r, core.ErrDenied)
+		return
+	}
+	data := incomingConsentPage{Action: incomingConsentPath + handle, ClientName: request.ClientName, Protected: request.LinkID != "", Automatic: request.Automatic}
 	var approve bool
 	if r.Method == http.MethodPost {
 		approve, err = incomingConsentAction(r.PostForm, data.Protected)

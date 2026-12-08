@@ -1,5 +1,12 @@
 {{define "content"}}
-{{if .OAuthCallbackHref}}
+{{if .OAuthContinue}}
+<form class="panel stack" action="/oauth/authorize/continue" method="post">
+  <p>Клиент MCP на {{.OAuthHost}}</p>
+  {{template "csrf" .}}
+  <input type="hidden" name="oauth_continue" value="{{.OAuthContinue}}">
+  <button type="submit">Проверить клиент MCP</button>
+</form>
+{{else if .OAuthCallbackHref}}
 {{if .OAuthCallbackMessage}}<p>{{.OAuthCallbackMessage}}</p>{{end}}
 <p><a {{.OAuthCallbackHref}} rel="noopener noreferrer">Продолжить на {{.OAuthHost}}</a></p>
 {{else if .OAuthURL}}

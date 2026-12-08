@@ -49,8 +49,9 @@ func oauthFlowKind(manual, automatic, staticKind, manualKind, autoKind string) s
 var errAutoOAuthLoad = errors.New("auto CIMD observation required")
 
 type autoOAuthStep struct {
-	lease       *IncomingAutoCIMDLease
-	observation IncomingAutoCIMDObservation
+	lease        *IncomingAutoCIMDLease
+	observation  IncomingAutoCIMDObservation
+	modeRevision string
 }
 
 type incomingAutoGrant struct {
@@ -107,7 +108,7 @@ func (o *IncomingOAuth) bindAutoOAuth(ctx context.Context, tx *sql.Tx, step *aut
 	if err != nil {
 		return err
 	}
-	if !control.Enabled || id.isPinned(manual) {
+	if !control.Enabled || id.isPinned(manual) || step.modeRevision != "" && control.Revision != step.modeRevision {
 		return ErrDenied
 	}
 	now := time.Now()
@@ -153,7 +154,8 @@ func lockOAuthFlowExpiry(ctx context.Context, tx *sql.Tx, owner, kind, id string
 	return expires, err
 }
 
-func validAutoOAuthCallback(raw string) bool {
+// ValidIncomingCIMDCallback applies the callback syntax of the CIMD profile.
+func ValidIncomingCIMDCallback(raw string) bool {
 	if !ValidIncomingOAuthRedirect(raw) {
 		return false
 	}
@@ -169,9 +171,9 @@ func (o *IncomingOAuth) BeginAutoConsent(ctx context.Context, session string, q 
 	if err := o.ValidateAuthorizationParameters(q); err != nil {
 		return "", err
 	}
-	if _, valid := autoCIMDDomain(q.ClientID); !valid || !validAutoOAuthCallback(q.RedirectURI) ||
+	if _, valid := autoCIMDDomain(q.ClientID); !valid || !ValidIncomingCIMDCallback(q.RedirectURI) ||
 		q.CIMDGeneration != "" || o.autoLoader == nil || o.HasStaticClient(q.ClientID) {
 		return "", ErrIncomingOAuthClient
 	}
-	return o.startConsent(ctx, session, q, true)
+	return o.startConsent(ctx, session, q, true, "")
 }

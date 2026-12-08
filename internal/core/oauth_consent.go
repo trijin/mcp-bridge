@@ -169,7 +169,7 @@ type IncomingOAuthRequest struct {
 // IncomingOAuthConsent contains the fields needed to display the consent screen.
 type IncomingOAuthConsent struct {
 	ClientID, ClientName, RedirectURI, Resource, LinkID string
-	CIMD                                                bool
+	CIMD, Automatic                                     bool
 }
 
 // IncomingOAuthDecision contains the trusted redirect parameters. An empty Code is a denial.
@@ -241,10 +241,10 @@ func (o *IncomingOAuth) BeginConsent(ctx context.Context, session string, q Inco
 	if _, _, err := o.boundClient(ctx, o.core.db, q, false); err != nil {
 		return "", err
 	}
-	return o.startConsent(ctx, session, q, false)
+	return o.startConsent(ctx, session, q, false, "")
 }
 
-func (o *IncomingOAuth) startConsent(ctx context.Context, session string, q IncomingOAuthRequest, automatic bool) (string, error) {
+func (o *IncomingOAuth) startConsent(ctx context.Context, session string, q IncomingOAuthRequest, automatic bool, modeRevision string) (string, error) {
 	common := o.origin + "/mcp"
 	link, linked := strings.CutPrefix(q.Resource, common+"/")
 	token := random()
@@ -277,6 +277,7 @@ func (o *IncomingOAuth) startConsent(ctx context.Context, session string, q Inco
 			record.LinkID = g.ID
 		}
 		if automatic {
+			step.modeRevision = modeRevision
 			if err := o.bindAutoOAuth(ctx, tx, step, owner, q.ClientID, q.RedirectURI, "", sessionExpires, false); err != nil {
 				return err
 			}
@@ -315,6 +316,7 @@ func (o *IncomingOAuth) Consent(ctx context.Context, session, token string) (Inc
 	return IncomingOAuthConsent{
 		ClientID: client.ID, ClientName: client.Name, RedirectURI: record.Request.RedirectURI,
 		Resource: record.Request.Resource, LinkID: record.LinkID, CIMD: record.Request.CIMDGeneration != "" || record.AutoGeneration != "",
+		Automatic: record.AutoGeneration != "",
 	}, nil
 }
 
@@ -525,11 +527,11 @@ func (o *IncomingOAuth) pruneExpired(ctx context.Context, tx *sql.Tx, owner stri
 	now := time.Now().Unix()
 	rows, err := tx.QueryContext(ctx, `
 		DELETE FROM bridge_tickets WHERE owner=$1 AND expires<=$2 AND digest IN (
-			SELECT digest FROM bridge_tickets WHERE owner=$1 AND kind IN ($3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) AND expires<=$2
+			SELECT digest FROM bridge_tickets WHERE owner=$1 AND kind IN ($3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AND expires<=$2
 			ORDER BY expires,digest LIMIT 32
 		) RETURNING digest,kind`, owner, now, oauthConsentKind, oauthCodeKind, oauthAccessKind, oauthRefreshKind,
 		oauthCIMDConsentKind, oauthCIMDCodeKind, oauthCIMDAccessKind, oauthCIMDRefreshKind,
-		oauthAutoConsentKind, oauthAutoCodeKind, oauthAutoAccessKind, oauthAutoRefreshKind)
+		oauthAutoConsentKind, oauthAutoCodeKind, oauthAutoAccessKind, oauthAutoRefreshKind, oauthAutoContinueKind)
 	if err != nil {
 		return err
 	}

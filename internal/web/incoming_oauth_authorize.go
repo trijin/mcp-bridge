@@ -38,13 +38,21 @@ func newAuthorizeSeal() (cipher.AEAD, error) {
 }
 
 func (a *App) sealAuthorize(raw, csrf, generation string) string {
+	return a.sealAuthorizePurpose(raw, csrf, generation)
+}
+
+func (a *App) sealAuthorizePurpose(raw, purpose, generation string) string {
 	payload := binary.BigEndian.AppendUint64(nil, uint64(time.Now().Add(authorizeLoginTTL).Unix()))
-	sealed := a.authorizeSeal.Seal(nil, nil, append(payload, generation+"\n"+raw...), []byte(csrf))
+	sealed := a.authorizeSeal.Seal(nil, nil, append(payload, generation+"\n"+raw...), []byte(purpose))
 	return base64.RawURLEncoding.EncodeToString(sealed)
 }
 
 func (a *App) openAuthorize(token, csrf string) (raw, generation string) {
-	if a.authorizeSeal == nil || csrf == "" ||
+	return a.openAuthorizePurpose(token, csrf)
+}
+
+func (a *App) openAuthorizePurpose(token, purpose string) (raw, generation string) {
+	if a.authorizeSeal == nil || purpose == "" ||
 		len(token) > base64.RawURLEncoding.EncodedLen(8+44+maxAuthorizeQuery+a.authorizeSeal.Overhead()) {
 		return "", ""
 	}
@@ -52,7 +60,7 @@ func (a *App) openAuthorize(token, csrf string) (raw, generation string) {
 	if err != nil {
 		return "", ""
 	}
-	payload, err := a.authorizeSeal.Open(nil, nil, value, []byte(csrf))
+	payload, err := a.authorizeSeal.Open(nil, nil, value, []byte(purpose))
 	if err != nil || len(payload) <= 8 || binary.BigEndian.Uint64(payload) <= uint64(time.Now().Unix()) {
 		return "", ""
 	}
@@ -70,12 +78,25 @@ func (a *App) cabinetLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := r.PostForm.Get(field)
-	raw, generation := a.openAuthorize(token, a.cookie(r, "bridge_csrf"))
+	csrf := a.cookie(r, "bridge_csrf")
+	raw, generation := a.openAuthorize(token, csrf)
+	automatic := raw == ""
+	if automatic {
+		raw, generation = a.openAuthorizePurpose(token, a.autoAuthorizePurpose(csrf))
+	}
 	if len(r.PostForm[field]) != 1 || raw == "" {
 		a.fail(w, r, core.ErrInvalid)
 		return
 	}
+	if automatic && !a.incomingAutoAuthority(r) {
+		http.NotFound(w, r)
+		return
+	}
 	a.loginWithContinuation(w, r, authForm{Next: "/", OAuthContinuation: token}, func(session string) {
+		if automatic {
+			a.authorizeAutoRequest(w, r, raw, session, generation)
+			return
+		}
 		a.authorizeRequest(w, r, raw, session, &generation)
 	})
 }
@@ -86,7 +107,7 @@ func (a *App) incomingAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if static, cimd, _ := a.config.IncomingOAuth.IncomingOAuthModes(r.Context()); !static && !cimd {
+	if !a.incomingOAuthAvailable(r) {
 		http.NotFound(w, r)
 		return
 	}
@@ -106,12 +127,14 @@ func (a *App) authorizeRequest(w http.ResponseWriter, r *http.Request, raw, sess
 		a.fail(w, r, core.ErrInvalid)
 		return
 	}
-	request := core.IncomingOAuthRequest{
-		ClientID: params.Get("client_id"), RedirectURI: params.Get("redirect_uri"), Resource: params.Get("resource"),
-		Challenge: params.Get("code_challenge"), ChallengeMethod: params.Get("code_challenge_method"),
-		State: params.Get("state"),
-	}
+	request := incomingAuthorizeRequest(params)
 	oauth := a.config.IncomingOAuth
+	if expected == nil {
+		if revision, err := oauth.AutoConsentRevision(r.Context(), request.ClientID); err == nil {
+			a.authorizeAutoRequest(w, r, raw, "", revision)
+			return
+		}
+	}
 	generation, err := oauth.BindAuthorization(r.Context(), request)
 	if err != nil || expected != nil && *expected != generation {
 		a.fail(w, r, core.ErrInvalid)
@@ -147,6 +170,14 @@ func (a *App) authorizeRequest(w http.ResponseWriter, r *http.Request, raw, sess
 		return
 	}
 	incomingOAuthLocation(w, incomingConsentPath+handle)
+}
+
+func incomingAuthorizeRequest(params url.Values) core.IncomingOAuthRequest {
+	return core.IncomingOAuthRequest{
+		ClientID: params.Get("client_id"), RedirectURI: params.Get("redirect_uri"), Resource: params.Get("resource"),
+		Challenge: params.Get("code_challenge"), ChallengeMethod: params.Get("code_challenge_method"),
+		State: params.Get("state"),
+	}
 }
 
 func parseAuthorizeQuery(raw string) (url.Values, bool) {
