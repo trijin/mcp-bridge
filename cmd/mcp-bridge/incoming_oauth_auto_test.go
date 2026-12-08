@@ -1,0 +1,266 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"mcp-bridge/internal/core"
+	"mcp-bridge/internal/gateway"
+)
+
+const (
+	autoAppClient       = "https://publisher.fixture-mcp.net/common"
+	autoAppLinkedClient = "https://publisher.fixture-mcp.net/protected"
+	autoAppContinue     = "/oauth/authorize/continue"
+)
+
+func TestAppIncomingOAuthAutomaticCIMD(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		t.Run(driver, func(t *testing.T) {
+			ctx := t.Context()
+			db := oauthAppDB(t, driver)
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			owner, err := db.Register(ctx, "owner", oauthFixturePassword, "")
+			must(err)
+			must(db.SetSettings(ctx, owner.ID, core.Settings{
+				Registration: "admin-create", PrivateMode: "selected", AllowedCIDRs: []string{"127.0.0.1/32"},
+			}))
+
+			var loads, providerStatus atomic.Int32
+			providerStatus.Store(http.StatusOK)
+			client := gateway.NewIncomingCIMDHTTPClient()
+			client.Transport = incomingCIMDTransport(func(r *http.Request) (*http.Response, error) {
+				loads.Add(1)
+				id := r.URL.String()
+				if (id != autoAppClient && id != autoAppLinkedClient) || r.Method != http.MethodGet ||
+					r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Accept") != "application/json" {
+					t.Error("CIMD loaded an unexpected destination or forwarded credentials")
+				}
+				status := int(providerStatus.Load())
+				header := http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"max-age=300"}}
+				if id == autoAppClient {
+					// The received representation is already stale, even
+					// though the declared max-age is five minutes.
+					header.Set("Age", "300")
+				}
+				body := fmt.Sprintf(`{"client_id":%q,"client_name":"Synthetic CIMD client","redirect_uris":[%q],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, id, oauthFixtureRedirect)
+				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			app := httptest.NewUnstartedServer(nil)
+			base := "https://" + app.Listener.Addr().String()
+			backend, err := newCoreBackendWithIncomingCIMD(config{PublicBaseURL: base}, db, client)
+			must(err)
+			app.Config.Handler, err = newHTTPHandler(base, backend, backend.Refresh, ctx)
+			must(err)
+			app.StartTLS()
+			t.Cleanup(app.Close)
+
+			var calls atomic.Int32
+			fixture := mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
+			for _, name := range []string{"allowed", "denied"} {
+				mcp.AddTool(fixture, &mcp.Tool{Name: name}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+					calls.Add(1)
+					return &mcp.CallToolResult{}, nil, nil
+				})
+			}
+			upstream := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return fixture }, nil))
+			t.Cleanup(upstream.Close)
+			u, err := db.SaveUpstream(ctx, owner.ID, core.Upstream{Name: "Synthetic upstream", URL: upstream.URL, Transport: "streamable", Auth: "none"})
+			must(err)
+			must(backend.Refresh(ctx, owner.ID, u.ID))
+			manual, err := db.SaveGrant(ctx, owner.ID, core.Grant{Name: "Manual", Kind: "token", Policy: core.Policy{All: true}})
+			must(err)
+			link, err := db.SaveGrant(ctx, owner.ID, core.Grant{Name: "Protected", Kind: "link", Protected: true,
+				Policy: core.Policy{Upstreams: map[string]core.Selection{u.ID: {Tools: []string{"denied"}}}}})
+			must(err)
+			linkPath := "/mcp/" + link.Secret
+			names := smokeCatalog(t, oauthAppSession(t, app, "/mcp", manual.Secret), 2)
+
+			browser := oauthAppBrowser(t, app)
+			browser.request(http.MethodGet, "/oauth/token", nil, http.StatusNotFound)
+			must(db.SetIncomingAutoCIMD(ctx, true))
+			// A persisted automatic setting alone cannot activate the
+			// production constructor or publish automatic discovery.
+			published, err := newCoreBackend(config{PublicBaseURL: base}, db)
+			must(err)
+			publishedHandler, err := newHTTPHandler(base, published, published.Refresh, ctx)
+			must(err)
+			for _, path := range []string{"/oauth/authorize", autoAppContinue, "/oauth/token", "/.well-known/oauth-authorization-server"} {
+				w := httptest.NewRecorder()
+				publishedHandler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, base+path, nil))
+				if w.Code != http.StatusNotFound {
+					t.Fatalf("published constructor exposed %s", path)
+				}
+			}
+			for _, path := range []string{"/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource" + linkPath} {
+				browser.request(http.MethodGet, path, nil, http.StatusNotFound)
+			}
+			for _, path := range []string{"/oauth//authorize/continue", "/oauth/./authorize/continue", "/oauth/authorize/continue/", "/oauth/authorize/%63ontinue"} {
+				_, location := browser.request(http.MethodGet, path, nil, http.StatusNotFound)
+				if location != "" {
+					t.Fatal("an alias for the continuation redirected")
+				}
+			}
+			code := autoOAuthAppConsent(browser, "/mcp", autoAppClient, "owner", &loads)
+			form := url.Values{
+				"grant_type": {"authorization_code"}, "client_id": {autoAppClient}, "redirect_uri": {oauthFixtureRedirect},
+				"resource": {base + "/mcp"}, "code": {code}, "code_verifier": {oauthFixtureVerifier},
+			}
+			clientWithoutCookies := &http.Client{Transport: app.Client().Transport, Timeout: 10 * time.Second}
+			for key, bad := range map[string]string{
+				"client_id": autoAppLinkedClient, "redirect_uri": oauthFixtureRedirect + "&other=x", "resource": base + linkPath,
+				"code": strings.Repeat("x", 43), "code_verifier": strings.Repeat("x", 43),
+			} {
+				wrong := maps.Clone(form)
+				wrong.Set(key, bad)
+				expectAutoOAuthToken(t, clientWithoutCookies, base, wrong, http.StatusBadRequest, "invalid_grant")
+			}
+			if loads.Load() != 2 {
+				t.Fatal("discovery, GET, invalid CSRF or bad proof reached the loader")
+			}
+			providerStatus.Store(http.StatusServiceUnavailable)
+			expectAutoOAuthToken(t, clientWithoutCookies, base, form, http.StatusServiceUnavailable, "temporarily_unavailable")
+			providerStatus.Store(http.StatusOK)
+			pair := retryAutoOAuthToken(t, clientWithoutCookies, base, form)
+			if pair.ExpiresIn < 14*60 || loads.Load() != 4 {
+				t.Fatal("code did not use independent token lifetime and recheck stale metadata")
+			}
+			checkOAuthAppTool(t, app, "/mcp", pair.AccessToken, names[0].Name, names[1].Name, &calls)
+			if loads.Load() != 4 {
+				t.Fatal("MCP access refreshed metadata")
+			}
+			refresh := url.Values{"grant_type": {"refresh_token"}, "client_id": {autoAppClient}, "resource": {base + "/mcp"}, "refresh_token": {pair.RefreshToken}}
+			for key, bad := range map[string]string{
+				"client_id": autoAppLinkedClient, "resource": base + linkPath, "refresh_token": strings.Repeat("x", 43),
+			} {
+				wrong := maps.Clone(refresh)
+				wrong.Set(key, bad)
+				expectAutoOAuthToken(t, clientWithoutCookies, base, wrong, http.StatusBadRequest, "invalid_grant")
+			}
+			browser.request(http.MethodGet, "/.well-known/oauth-authorization-server", nil, http.StatusNotFound)
+			if loads.Load() != 4 {
+				t.Fatal("invalid refresh proof or discovery after OAuth issuance reached the loader")
+			}
+			providerStatus.Store(http.StatusTooManyRequests)
+			expectAutoOAuthToken(t, clientWithoutCookies, base, refresh, http.StatusServiceUnavailable, "temporarily_unavailable")
+			providerStatus.Store(http.StatusOK)
+			rotated := retryAutoOAuthToken(t, clientWithoutCookies, base, refresh)
+			_, originalGrant, err := backend.IncomingOAuth.ResolveAccess(ctx, "", pair.AccessToken)
+			must(err)
+			_, rotatedGrant, err := backend.IncomingOAuth.ResolveAccess(ctx, "", rotated.AccessToken)
+			must(err)
+			if originalGrant.ID != rotatedGrant.ID || loads.Load() != 6 {
+				t.Fatal("refresh did not preserve the authorization across stale catalog rechecks")
+			}
+			rotatedSession := checkOAuthAppTool(t, app, "/mcp", rotated.AccessToken, names[0].Name, names[1].Name, &calls)
+
+			linkCode := autoOAuthAppConsent(browser, linkPath, autoAppLinkedClient, "", &loads)
+			form.Set("client_id", autoAppLinkedClient)
+			form.Set("resource", base+linkPath)
+			form.Set("code", linkCode)
+			linkPair := expectAutoOAuthToken(t, clientWithoutCookies, base, form, http.StatusOK, "")
+			checkOAuthAppTool(t, app, linkPath, linkPair.AccessToken, names[1].Name, names[0].Name, &calls)
+			linkRefresh := url.Values{"grant_type": {"refresh_token"}, "client_id": {autoAppLinkedClient}, "resource": {base + linkPath}, "refresh_token": {linkPair.RefreshToken}}
+			expectAutoOAuthToken(t, clientWithoutCookies, base, linkRefresh, http.StatusOK, "")
+			if loads.Load() != 7 {
+				t.Fatal("fresh protected client unnecessarily reloaded its metadata")
+			}
+
+			providerStatus.Store(http.StatusNotFound)
+			refresh.Set("refresh_token", rotated.RefreshToken)
+			expectAutoOAuthToken(t, clientWithoutCookies, base, refresh, http.StatusBadRequest, "invalid_client")
+			expectAutoOAuthToken(t, clientWithoutCookies, base, refresh, http.StatusBadRequest, "invalid_grant")
+			before := calls.Load()
+			result, err := rotatedSession.CallTool(ctx, &mcp.CallToolParams{Name: names[0].Name})
+			if (err == nil && !result.IsError) || calls.Load() != before || loads.Load() != 8 {
+				t.Fatal("terminal client failure did not revoke the generation")
+			}
+		})
+	}
+}
+
+func autoOAuthAppConsent(b *smokeBrowser, resource, clientID, login string, loads *atomic.Int32) string {
+	b.t.Helper()
+	before := loads.Load()
+	params := oauthAppAuthorizeParams(b.base + resource)
+	params.Set("client_id", clientID)
+	page := b.get("/oauth/authorize?" + params.Encode())
+	if login != "" {
+		page, _ = b.request(http.MethodPost, "/login", url.Values{
+			"csrf": {smokeField(b.t, page, "csrf")}, "login": {login}, "password": {oauthFixturePassword},
+			"oauth_continue": {smokeField(b.t, page, "oauth_continue")},
+		}, http.StatusOK)
+	}
+	proof := smokeField(b.t, page, "oauth_continue")
+	b.request(http.MethodPost, autoAppContinue, url.Values{"oauth_continue": {proof}}, http.StatusForbidden)
+	if loads.Load() != before {
+		b.t.Fatal("authorize GET, login or invalid CSRF loaded client metadata")
+	}
+	_, consent := b.request(http.MethodPost, autoAppContinue, url.Values{"csrf": {smokeField(b.t, page, "csrf")}, "oauth_continue": {proof}}, http.StatusSeeOther)
+	return approveOAuthAppConsent(b, resource, consent, "")
+}
+
+func expectAutoOAuthToken(t *testing.T, client *http.Client, base string, form url.Values, want int, wantError string) oauthAppTokens {
+	t.Helper()
+	status, tokens, reason := requestAutoOAuthToken(t, client, base, form)
+	if status != want || reason != wantError {
+		t.Fatalf("token endpoint returned %d %q, want %d %q", status, reason, want, wantError)
+	}
+	return tokens
+}
+
+func requestAutoOAuthToken(t *testing.T, client *http.Client, base string, form url.Values) (int, oauthAppTokens, string) {
+	t.Helper()
+	res, err := client.PostForm(base+"/oauth/token", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.Header.Get("Cache-Control") != "no-store" || res.Header.Get("Pragma") != "no-cache" {
+		t.Fatal("token response may be cached")
+	}
+	var body struct {
+		oauthAppTokens
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode == http.StatusOK && (body.AccessToken == "" || body.RefreshToken == "" ||
+		body.RefreshToken == form.Get("refresh_token") || body.TokenType != "Bearer" || body.ExpiresIn <= 0 || body.ExpiresIn > 900) {
+		t.Fatal("token endpoint did not return a newly issued pair")
+	}
+	return res.StatusCode, body.oauthAppTokens, body.Error
+}
+
+func retryAutoOAuthToken(t *testing.T, client *http.Client, base string, form url.Values) oauthAppTokens {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		status, pair, reason := requestAutoOAuthToken(t, client, base, form)
+		if status == http.StatusOK && reason == "" {
+			return pair
+		}
+		if status != http.StatusServiceUnavailable || reason != "temporarily_unavailable" || time.Now().After(deadline) {
+			t.Fatalf("token retry returned %d %q", status, reason)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}

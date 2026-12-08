@@ -140,9 +140,21 @@ func serve(ctx context.Context, cfg config, db *core.Core) error {
 }
 
 func newCoreBackend(cfg config, db *core.Core) (gateway.CoreBackend, error) {
+	return newCoreBackendWithIncomingCIMD(cfg, db, nil)
+}
+
+// A caller must explicitly supply the isolated CIMD client and enable the
+// persisted mode. The production constructor keeps the published catalog.
+func newCoreBackendWithIncomingCIMD(cfg config, db *core.Core, client *http.Client) (gateway.CoreBackend, error) {
 	backend := gateway.CoreBackend{DB: db, OutboundCIMD: newOutboundCIMD(cfg.PublicBaseURL)}
-	if strings.HasPrefix(cfg.PublicBaseURL, "https://") || len(cfg.IncomingOAuthClients) != 0 {
-		oauth, err := db.NewIncomingOAuth(cfg.PublicBaseURL, cfg.IncomingOAuthClients)
+	if strings.HasPrefix(cfg.PublicBaseURL, "https://") || len(cfg.IncomingOAuthClients) != 0 || client != nil {
+		var oauth *core.IncomingOAuth
+		var err error
+		if client != nil {
+			oauth, err = db.NewIncomingOAuthWithAutoCIMD(cfg.PublicBaseURL, cfg.IncomingOAuthClients, autoIncomingCIMDLoader(client))
+		} else {
+			oauth, err = db.NewIncomingOAuth(cfg.PublicBaseURL, cfg.IncomingOAuthClients)
+		}
 		if err != nil {
 			return backend, errors.New("invalid INCOMING_OAUTH_CLIENTS_JSON catalog or HTTPS PUBLIC_BASE_URL")
 		}
@@ -236,7 +248,8 @@ func aliasedOAuthPath(u *url.URL, matches func(string) bool) bool {
 }
 
 func browserOAuthPath(value string) bool {
-	return value == "/oauth/authorize" || value == "/oauth/consent" || strings.HasPrefix(value, "/oauth/consent/")
+	return value == "/oauth/authorize" || value == "/oauth/authorize/continue" ||
+		value == "/oauth/consent" || strings.HasPrefix(value, "/oauth/consent/")
 }
 
 func drainableMCP(streams context.Context, handler http.Handler) http.Handler {

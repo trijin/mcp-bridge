@@ -72,6 +72,24 @@ type incomingCIMDFailure struct {
 	err  error
 }
 
+func autoIncomingCIMDLoader(client *http.Client) core.IncomingAutoCIMDLoader {
+	return func(ctx context.Context, id string) core.IncomingAutoCIMDResult {
+		doc, response, failure := loadIncomingCIMD(ctx, client, id)
+		if failure != nil {
+			if failure.kind == incomingCIMDTemporary {
+				return core.IncomingAutoCIMDResult{Failure: core.IncomingAutoCIMDTransient}
+			}
+			return core.IncomingAutoCIMDResult{Failure: core.IncomingAutoCIMDTerminal}
+		}
+		return core.IncomingAutoCIMDResult{
+			Profile: core.IncomingAutoCIMDProfile{
+				ClientID: doc.ClientID, ClientName: doc.ClientName, RedirectURIs: doc.RedirectURIs, Refresh: doc.Refresh,
+			},
+			FreshUntil: response.automaticFreshUntil(),
+		}
+	}
+}
+
 type incomingCIMDDirectTransport struct {
 	http.RoundTripper
 }

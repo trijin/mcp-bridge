@@ -36,6 +36,14 @@ func (b CoreBackend) refreshIncomingOAuth(ctx context.Context, refresh core.Inco
 	return b.IncomingOAuth.Refresh(ctx, refresh)
 }
 
+func (b CoreBackend) incomingAutoOAuthTokenAvailable(ctx context.Context, origin string) bool {
+	if !b.IncomingOAuth.AvailableOn(b.DB, origin) {
+		return false
+	}
+	_, err := b.IncomingOAuth.AutoConsentRevision(ctx, "")
+	return err == nil
+}
+
 func (h *incomingHandler) serveOAuthToken(w http.ResponseWriter, r *http.Request) bool {
 	if r.URL.Path != incomingTokenPath {
 		return false
@@ -51,8 +59,13 @@ func (h *incomingHandler) serveOAuthToken(w http.ResponseWriter, r *http.Request
 		return true
 	}
 	if _, enabled := h.oauthResource(r.Context(), "/mcp"); !enabled {
-		http.NotFound(w, r)
-		return true
+		auto, ok := h.backend.(interface {
+			incomingAutoOAuthTokenAvailable(context.Context, string) bool
+		})
+		if !ok || !auto.incomingAutoOAuthTokenAvailable(r.Context(), h.origin) {
+			http.NotFound(w, r)
+			return true
+		}
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -102,6 +115,10 @@ func (h *incomingHandler) serveOAuthToken(w http.ResponseWriter, r *http.Request
 		return true
 	}
 	switch {
+	case errors.Is(err, core.ErrIncomingAutoCIMDBusy):
+		writeIncomingTokenJSON(w, http.StatusServiceUnavailable, incomingTokenError{"temporarily_unavailable"})
+	case errors.Is(err, core.ErrIncomingOAuthClient):
+		writeIncomingTokenJSON(w, http.StatusBadRequest, incomingTokenError{"invalid_client"})
 	case errors.Is(err, core.ErrDenied):
 		writeIncomingTokenJSON(w, http.StatusBadRequest, incomingTokenError{"invalid_grant"})
 	case err != nil:

@@ -376,6 +376,11 @@ func oauthAppConsent(b *smokeBrowser, resourcePath, login, copyFrom string) stri
 			"login": {login}, "password": {oauthFixturePassword}, "oauth_continue": {smokeField(b.t, page, "oauth_continue")},
 		})
 	}
+	return approveOAuthAppConsent(b, resourcePath, consent, copyFrom)
+}
+
+func approveOAuthAppConsent(b *smokeBrowser, resourcePath, consent, copyFrom string) string {
+	b.t.Helper()
 	if !strings.HasPrefix(consent, "/oauth/consent/") {
 		b.t.Fatal("expected a pending consent")
 	}
