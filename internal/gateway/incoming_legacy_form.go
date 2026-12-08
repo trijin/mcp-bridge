@@ -518,9 +518,10 @@ func (op *legacyToolOperation) read(ctx context.Context, conn mcp.Connection) (j
 				op.mu.Unlock()
 				return &copy, nil
 			}
-			if msg.Method == "notifications/cancelled" && callbackCancelled(msg.Params, op.callbackID) {
-				op.mu.Unlock()
+			if msg.Method == "notifications/cancelled" && !op.acked && callbackCancelled(msg.Params, op.callbackID) {
+				// Order cancellation with the one permitted write.
 				op.cancel()
+				op.mu.Unlock()
 				return nil, errToolForm
 			}
 		}
@@ -529,16 +530,16 @@ func (op *legacyToolOperation) read(ctx context.Context, conn mcp.Connection) (j
 }
 
 func callbackCancelled(raw json.RawMessage, id jsonrpc.ID) bool {
-	var params struct {
-		RequestID string `json:"requestId"`
+	if !id.IsValid() {
+		return false
 	}
-	return id.IsValid() && json.Unmarshal(raw, &params) == nil && params.RequestID == id.Raw()
+	candidate, err := legacyFormObjectID(raw, "requestId", false)
+	return err == nil && candidate == id
 }
 
 // acceptCallback runs on the transport before the SDK can type-decode params.
 func (op *legacyToolOperation) acceptCallback(req *jsonrpc.Request) bool {
-	id, stringID := req.ID.Raw().(string)
-	if req.Method != "elicitation/create" || !stringID || id == "" || !op.live() || !op.toolID.IsValid() ||
+	if req.Method != "elicitation/create" || !req.ID.IsValid() || req.ID.Raw() == "" || !op.live() || !op.toolID.IsValid() ||
 		op.terminal || op.callbackID.IsValid() || len(req.Params) > toolFormResultBytes || !uniqueFormKeys(req.Params) {
 		return false
 	}

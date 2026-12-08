@@ -137,8 +137,13 @@ func (c *legacyFormConnection) Write(ctx context.Context, message jsonrpc.Messag
 }
 
 // Check the original top-level ID before the SDK can normalize a JSON number.
-// Nested IDs, including the callback cancellation payload, retain their own rules.
 func legacyFormWireID(data []byte) (jsonrpc.ID, error) {
+	return legacyFormObjectID(data, "id", true)
+}
+
+// Find a single, exactly spelled ID field without normalizing its JSON value.
+// Only the outer JSON-RPC envelope may omit the field for a notification.
+func legacyFormObjectID(data []byte, idField string, allowNotification bool) (jsonrpc.ID, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	var id jsonrpc.ID
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
@@ -156,10 +161,10 @@ func legacyFormWireID(data []byte) (jsonrpc.ID, error) {
 		}
 		name := key.(string)
 		method = method || name == "method"
-		if !strings.EqualFold(name, "id") {
+		if !strings.EqualFold(name, idField) {
 			continue
 		}
-		if name != "id" || id.IsValid() {
+		if name != idField || id.IsValid() {
 			return id, errUpstream
 		}
 		if value[0] == '"' {
@@ -182,7 +187,7 @@ func legacyFormWireID(data []byte) (jsonrpc.ID, error) {
 	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
 		return id, errUpstream
 	}
-	if _, err := decoder.Token(); err != io.EOF || !method && !id.IsValid() {
+	if _, err := decoder.Token(); err != io.EOF || !id.IsValid() && !(allowNotification && method) {
 		return id, errUpstream
 	}
 	return id, nil

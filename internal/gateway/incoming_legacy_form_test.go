@@ -39,6 +39,7 @@ type legacyWire struct {
 	redirectGET, redirectReply          bool
 	callbackAtInitialize                bool
 	fragmentEvents                      bool
+	manualTerminal                      bool
 	responseID                          func(string, json.RawMessage) string
 }
 
@@ -149,7 +150,9 @@ func (l *legacyWire) handler(t *testing.T) http.HandlerFunc {
 				return
 			}
 			// Publish the terminal result first. The relay must also await ACK.
-			s.events <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, s.toolID.Load(), legacyTestToolResult)
+			if !l.manualTerminal {
+				s.events <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, s.toolID.Load(), legacyTestToolResult)
+			}
 			if l.beforeAck != nil {
 				select {
 				case <-l.beforeAck:
@@ -233,7 +236,18 @@ func receiveLegacy[T any](t *testing.T, c <-chan T) T {
 }
 
 func TestIncomingLegacyToolFormWire(t *testing.T) {
+	t.Run("string", func(t *testing.T) {
+		checkLegacyToolFormWire(t, `"actual-upstream-form-id"`)
+	})
+	t.Run("integer above 2^53", func(t *testing.T) {
+		checkLegacyToolFormWire(t, `9007199254740993`)
+	})
+}
+
+func checkLegacyToolFormWire(t *testing.T, callbackID string) {
+	t.Helper()
 	l := newLegacyWire(t)
+	l.callbackID = callbackID
 	l.fragmentEvents = true
 	l.callbackParams = `{"mode":"f\u006frm",` + strings.TrimPrefix(l.callbackParams, "{")
 	ack := make(chan struct{})
@@ -271,12 +285,35 @@ func TestIncomingLegacyToolFormWire(t *testing.T) {
 	if reply.method != "" || reply.session != call.session || string(reply.id) != l.callbackID || string(reply.result) != `{"action":"accept","content":{"amount":9007199254740993}}` {
 		t.Fatal("callback ID, session or exact content changed")
 	}
+	op := pendingLegacyOperation(t, f, continuation.RequestState)
+	waitLegacyTerminal(t, op)
+	close(ack)
+	if err := receiveLegacy(t, finished); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CallTool(t.Context(), continuation); err == nil || l.gets.Load() != 1 || l.calls.Load() != 1 || l.replies.Load() != 1 {
+		t.Fatal("continuation replayed network activity")
+	}
+	receiveLegacy(t, l.closed)
+	entries, err := f.db.DebugEntries(t.Context(), f.owner, f.source.ID)
+	if err != nil || len(entries) != 0 {
+		t.Fatal("interactive call appeared in debug history")
+	}
+}
+
+func pendingLegacyOperation(t *testing.T, f *formFixture, state string) *legacyToolOperation {
+	t.Helper()
 	f.h.forms.mu.Lock()
-	op := f.h.forms.legacy[continuation.RequestState]
+	op := f.h.forms.legacy[state]
 	f.h.forms.mu.Unlock()
 	if op == nil {
 		t.Fatal("legacy operation ended before the callback POST was acknowledged")
 	}
+	return op
+}
+
+func waitLegacyTerminal(t *testing.T, op *legacyToolOperation) {
+	t.Helper()
 	timeout := time.NewTimer(5 * time.Second)
 	defer timeout.Stop()
 	tick := time.NewTicker(time.Millisecond)
@@ -300,18 +337,6 @@ func TestIncomingLegacyToolFormWire(t *testing.T) {
 	case <-op.done:
 		t.Fatal("bridge completed before upstream POST acknowledged the form")
 	default:
-	}
-	close(ack)
-	if err := receiveLegacy(t, finished); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.CallTool(t.Context(), continuation); err == nil || l.gets.Load() != 1 || l.calls.Load() != 1 || l.replies.Load() != 1 {
-		t.Fatal("continuation replayed network activity")
-	}
-	receiveLegacy(t, l.closed)
-	entries, err := f.db.DebugEntries(t.Context(), f.owner, f.source.ID)
-	if err != nil || len(entries) != 0 {
-		t.Fatal("interactive call appeared in debug history")
 	}
 }
 
@@ -346,9 +371,7 @@ func TestIncomingLegacyToolFormStrictResponseID(t *testing.T) {
 
 func TestIncomingLegacyToolFormRejectsUnusableCallbacks(t *testing.T) {
 	for _, test := range []struct{ name, id, params string }{
-		{"small numeric", `1`, legacyTestForm},
 		{"fractional", `1.25`, legacyTestForm},
-		{"large numeric", `9007199254740993`, legacyTestForm},
 		{"empty ID", `""`, legacyTestForm},
 		{"duplicate schema", `"form"`, `{"message":"Please","requestedSchema":{"type":"object","type":"object","properties":{}}}`},
 		{"URL", `"form"`, `{"mode":"url","message":"Please","url":"https://example.test"}`},
@@ -637,6 +660,110 @@ func TestIncomingLegacyToolFormSSEDisconnectAndCancellation(t *testing.T) {
 				t.Fatal("invalidated callback reached upstream")
 			}
 		})
+	}
+}
+
+func TestIncomingLegacyToolFormNumericCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name, callbackID string
+		params           []string
+		cancel           bool
+	}{
+		{"match above 2^53", "9007199254740993", []string{`{"requestId":9007199254740993}`}, true},
+		{"invalid or unknown ID", "9007199254740992", []string{
+			`{"requestId":"9007199254740992"}`,
+			`{"requestId":9007199254740993}`,
+			`{"requestId":9007199254740992.0}`,
+			`{"requestId":9.007199254740992e15}`,
+			`{"requestId":0,"request\u0049d":9007199254740992}`,
+			`{"RequestId":9007199254740992}`,
+			`{"requestId":9007199254740992,"RequestId":0}`,
+			`{"method":"unused"}`,
+		}, false},
+		{"overflow cannot alias minimum", "-9223372036854775808", []string{
+			`{"requestId":9223372036854775808}`,
+			`{"requestId":-9223372036854775809}`,
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newLegacyWire(t)
+			l.callbackID = tc.callbackID
+			ack := make(chan struct{})
+			l.beforeAck = ack
+			f := legacyFixture(t, l, nil)
+			c := legacyClient(t, f, f.token)
+			continuation := legacyOpen(t, f, c)
+			op := pendingLegacyOperation(t, f, continuation.RequestState)
+			for _, params := range tc.params {
+				message := `{"jsonrpc":"2.0","method":"notifications/cancelled","params":` + params + `}`
+				select {
+				case l.extra <- message:
+				case <-l.closed:
+					t.Fatal("cancellation with an invalid or unknown ID closed the session")
+				case <-time.After(5 * time.Second):
+					t.Fatal("SSE did not accept the cancellation notification")
+				}
+			}
+			if tc.cancel {
+				receiveLegacy(t, l.closed)
+				_, err := c.CallTool(t.Context(), continuation)
+				if err == nil || l.replies.Load() != 0 {
+					t.Fatal("cancelled form caused a response POST")
+				}
+				return
+			}
+			finished := make(chan error, 1)
+			go func() {
+				result, err := c.CallTool(t.Context(), continuation)
+				if err == nil && (result == nil || result.IsError) {
+					err = fmt.Errorf("missing terminal tool result")
+				}
+				finished <- err
+			}()
+			waitLegacyTerminal(t, op)
+			close(ack)
+			if err := receiveLegacy(t, finished); err != nil || l.replies.Load() != 1 {
+				t.Fatalf("invalid cancellation prevented completion: %v", err)
+			}
+		})
+	}
+}
+
+func TestIncomingLegacyToolFormIgnoresCancellationAfterACK(t *testing.T) {
+	l := newLegacyWire(t)
+	l.callbackID = "9007199254740993"
+	l.manualTerminal = true
+	f := legacyFixture(t, l, nil)
+	c := legacyClient(t, f, f.token)
+	continuation := legacyOpen(t, f, c)
+	op := pendingLegacyOperation(t, f, continuation.RequestState)
+	var call legacyWireEvent
+	for call.method != "tools/call" {
+		call = receiveLegacy(t, l.seen)
+	}
+	finished := make(chan error, 1)
+	go func() {
+		result, err := c.CallTool(t.Context(), continuation)
+		if err == nil && (result == nil || result.IsError) {
+			err = fmt.Errorf("missing terminal tool result")
+		}
+		finished <- err
+	}()
+	receiveLegacy(t, op.ack)
+	for _, event := range []string{
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9007199254740993}}`,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, call.id, legacyTestToolResult),
+	} {
+		select {
+		case l.extra <- event:
+		case <-l.closed:
+			t.Fatal("cancellation after ACK prematurely closed the session")
+		case <-time.After(5 * time.Second):
+			t.Fatal("SSE did not accept the next event")
+		}
+	}
+	if err := receiveLegacy(t, finished); err != nil || l.replies.Load() != 1 {
+		t.Fatalf("cancellation after ACK prevented completion: %v", err)
 	}
 }
 
