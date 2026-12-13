@@ -23,6 +23,27 @@ const (
 	authorizeLoginTTL     = 10 * time.Minute
 )
 
+type oauthDiagnostic string
+
+const (
+	oauthQueryError        oauthDiagnostic = "OAUTH_QUERY"
+	oauthClientError       oauthDiagnostic = "OAUTH_CLIENT"
+	oauthResponseError     oauthDiagnostic = "OAUTH_RESPONSE"
+	oauthResourceError     oauthDiagnostic = "OAUTH_RESOURCE"
+	oauthPKCEError         oauthDiagnostic = "OAUTH_PKCE"
+	oauthStateError        oauthDiagnostic = "OAUTH_STATE"
+	oauthScopeError        oauthDiagnostic = "OAUTH_SCOPE"
+	oauthContinuationError oauthDiagnostic = "OAUTH_CONTINUE"
+	oauthAccessError       oauthDiagnostic = "OAUTH_ACCESS"
+	oauthMetadataError     oauthDiagnostic = "OAUTH_METADATA"
+)
+
+type authorizeQuery struct {
+	values        url.Values
+	continuation  string
+	requestObject bool
+}
+
 func validAuthorizeState(state string) bool {
 	return len(state) <= 4096 && strings.IndexFunc(state, func(r rune) bool { return r < ' ' || r >= 127 }) < 0
 }
@@ -84,8 +105,9 @@ func (a *App) cabinetLogin(w http.ResponseWriter, r *http.Request) {
 	if automatic {
 		raw, generation = a.openAuthorizePurpose(token, a.autoAuthorizePurpose(csrf))
 	}
-	if len(r.PostForm[field]) != 1 || raw == "" {
-		a.fail(w, r, core.ErrInvalid)
+	query, ok := parseAuthorizeQuery(raw)
+	if len(r.PostForm[field]) != 1 || !ok {
+		a.failIncomingOAuth(w, r, core.ErrInvalid, oauthContinuationError)
 		return
 	}
 	if automatic && !a.incomingAutoAuthority(r) {
@@ -94,10 +116,10 @@ func (a *App) cabinetLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	a.loginWithContinuation(w, r, authForm{Next: "/", OAuthContinuation: token}, func(session string) {
 		if automatic {
-			a.authorizeAutoRequest(w, r, raw, session, generation)
+			a.authorizeAutoRequest(w, r, query, session, generation)
 			return
 		}
-		a.authorizeRequest(w, r, raw, session, &generation)
+		a.authorizeRequest(w, r, query, session, &generation)
 	})
 }
 
@@ -116,33 +138,33 @@ func (a *App) incomingAuthorize(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	a.authorizeRequest(w, r, r.URL.RawQuery, "", nil)
+	query, ok := parseAuthorizeQuery(r.URL.RawQuery)
+	if !ok {
+		a.failIncomingOAuth(w, r, core.ErrInvalid, oauthQueryError)
+		return
+	}
+	a.authorizeRequest(w, r, query, "", nil)
 }
 
 // authorizeRequest also resumes a validated request inside the login POST,
 // using the just-issued session instead of adding another browser URL.
-func (a *App) authorizeRequest(w http.ResponseWriter, r *http.Request, raw, session string, expected *string) {
-	params, ok := parseAuthorizeQuery(raw)
-	if !ok {
-		a.fail(w, r, core.ErrInvalid)
-		return
-	}
-	request := incomingAuthorizeRequest(params)
+func (a *App) authorizeRequest(w http.ResponseWriter, r *http.Request, query authorizeQuery, session string, expected *string) {
+	request := incomingAuthorizeRequest(query.values)
 	oauth := a.config.IncomingOAuth
 	if expected == nil {
 		if revision, err := oauth.AutoConsentRevision(r.Context(), request.ClientID); err == nil {
-			a.authorizeAutoRequest(w, r, raw, "", revision)
+			a.authorizeAutoRequest(w, r, query, "", revision)
 			return
 		}
 	}
 	generation, err := oauth.BindAuthorization(r.Context(), request)
 	if err != nil || expected != nil && *expected != generation {
-		a.fail(w, r, core.ErrInvalid)
+		a.failIncomingOAuth(w, r, core.ErrInvalid, oauthClientError)
 		return
 	}
 	request.CIMDGeneration = generation
-	if code := authorizeRequestError(oauth, params, request); code != "" {
-		a.failIncomingAuthorize(w, r, request, core.ErrInvalid, code)
+	if wireCode, diagnostic := authorizeRequestError(oauth, query.values, request); wireCode != "" {
+		a.failIncomingAuthorize(w, r, request, core.ErrInvalid, wireCode, diagnostic)
 		return
 	}
 	if session == "" {
@@ -152,21 +174,21 @@ func (a *App) authorizeRequest(w http.ResponseWriter, r *http.Request, raw, sess
 	}
 	if session == "" {
 		csrf := a.ensureCSRF(w, r)
-		token := a.sealAuthorize(raw, csrf, generation)
+		token := a.sealAuthorize(query.continuation, csrf, generation)
 		a.loginPage(w, r, http.StatusOK, authForm{Next: "/", OAuthContinuation: token}, csrf, "")
 		return
 	}
 	handle, err := oauth.BeginConsent(r.Context(), session, request)
 	if err != nil {
 		if errors.Is(err, core.ErrIncomingOAuthClient) {
-			a.fail(w, r, core.ErrInvalid)
+			a.failIncomingOAuth(w, r, core.ErrInvalid, oauthClientError)
 			return
 		}
 		code := "server_error"
 		if errors.Is(err, core.ErrDenied) {
 			code = "access_denied"
 		}
-		a.failIncomingAuthorize(w, r, request, err, code)
+		a.failIncomingAuthorize(w, r, request, err, code, oauthAccessError)
 		return
 	}
 	incomingOAuthLocation(w, incomingConsentPath+handle)
@@ -180,50 +202,71 @@ func incomingAuthorizeRequest(params url.Values) core.IncomingOAuthRequest {
 	}
 }
 
-func parseAuthorizeQuery(raw string) (url.Values, bool) {
+func parseAuthorizeQuery(raw string) (authorizeQuery, bool) {
 	if len(raw) == 0 || len(raw) > maxAuthorizeQuery {
-		return nil, false
+		return authorizeQuery{}, false
 	}
 	params, err := url.ParseQuery(raw)
 	if err != nil || params.Has("") {
-		return nil, false
+		return authorizeQuery{}, false
 	}
 	for _, values := range params {
 		if len(values) != 1 {
-			return nil, false
+			return authorizeQuery{}, false
 		}
 	}
-	return params, true
+	// Ignore unrecognized fields only after validating the original query.
+	// Preserve the supported fields' encoding so sealing cannot increase its size.
+	query := authorizeQuery{values: params, requestObject: params.Has("request") || params.Has("request_uri")}
+	var known []string
+	for pair := range strings.SplitSeq(raw, "&") {
+		field, _, _ := strings.Cut(pair, "=")
+		name, _ := url.QueryUnescape(field)
+		switch name {
+		case "client_id", "redirect_uri", "resource", "response_type", "response_mode", "code_challenge", "code_challenge_method", "state", "scope":
+			known = append(known, pair)
+		default:
+			delete(params, name)
+		}
+	}
+	query.continuation = strings.Join(known, "&")
+	return query, true
 }
 
-func authorizeRequestError(oauth *core.IncomingOAuth, params url.Values, request core.IncomingOAuthRequest) string {
+func authorizeRequestError(oauth *core.IncomingOAuth, params url.Values, request core.IncomingOAuthRequest) (string, oauthDiagnostic) {
 	if !validAuthorizeState(request.State) {
-		return "invalid_request"
+		return "invalid_request", oauthStateError
 	}
 	mode := params.Get("response_mode")
 	if params.Get("response_type") == "" || mode != "" && mode != "query" {
-		return "invalid_request"
+		return "invalid_request", oauthResponseError
 	}
 	if params.Get("response_type") != "code" {
-		return "unsupported_response_type"
+		return "unsupported_response_type", oauthResponseError
 	}
 	if err := oauth.ValidateAuthorizationParameters(request); err != nil {
 		if errors.Is(err, core.ErrInvalidOAuthResource) {
-			return "invalid_target"
+			return "invalid_target", oauthResourceError
 		}
-		return "invalid_request"
+		return "invalid_request", oauthPKCEError
 	}
 	if params.Get("scope") != "" {
-		return "invalid_scope"
+		return "invalid_scope", oauthScopeError
 	}
-	return ""
+	return "", ""
 }
 
-func (a *App) failIncomingAuthorize(w http.ResponseWriter, r *http.Request, request core.IncomingOAuthRequest, err error, code string) {
+func (a *App) failIncomingOAuth(w http.ResponseWriter, r *http.Request, err error, code oauthDiagnostic) {
+	status, message := describe(err)
+	account, _ := a.CurrentAccount(r)
+	a.render(w, r, status, "message", page{Title: "Действие не выполнено", Error: message, Account: account, OAuthErrorCode: code})
+}
+
+func (a *App) failIncomingAuthorize(w http.ResponseWriter, r *http.Request, request core.IncomingOAuthRequest, err error, code string, diagnostic oauthDiagnostic) {
 	if request.CIMDGeneration != "" {
 		current, err := a.config.IncomingOAuth.BindAuthorization(r.Context(), request)
 		if err != nil || current != request.CIMDGeneration {
-			a.fail(w, r, core.ErrInvalid)
+			a.failIncomingOAuth(w, r, core.ErrInvalid, oauthClientError)
 			return
 		}
 	}
@@ -233,7 +276,7 @@ func (a *App) failIncomingAuthorize(w http.ResponseWriter, r *http.Request, requ
 		return
 	}
 	status, message := describe(err)
-	a.renderIncomingOAuthCallback(w, r, target, status, page{Title: "Авторизация OAuth не завершена", Error: message})
+	a.renderIncomingOAuthCallback(w, r, target, status, page{Title: "Авторизация OAuth не завершена", Error: message, OAuthErrorCode: diagnostic})
 }
 
 func (a *App) incomingOAuthCallback(target, state string, params url.Values) string {

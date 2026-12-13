@@ -418,12 +418,19 @@ func autoOAuthAppConsent(b *smokeBrowser, resource, clientID, login string, load
 	before := loads.Load()
 	params := oauthAppAuthorizeParams(b.base + resource)
 	params.Set("client_id", clientID)
+	if resource != "/mcp" {
+		params.Set("ui_locales", "ru-RU")
+		params.Set("id_token_hint", "synthetic-ignored-hint")
+	}
 	page := b.get("/oauth/authorize?" + params.Encode())
 	if login != "" {
 		page, _ = b.request(http.MethodPost, "/login", url.Values{
 			"csrf": {smokeField(b.t, page, "csrf")}, "login": {login}, "password": {oauthFixturePassword},
 			"oauth_continue": {smokeField(b.t, page, "oauth_continue")},
 		}, http.StatusOK)
+	}
+	if strings.Contains(page, "synthetic-ignored-hint") {
+		b.t.Fatal("optional OAuth hint leaked into the browser page")
 	}
 	proof := smokeField(b.t, page, "oauth_continue")
 	b.request(http.MethodPost, autoAppContinue, url.Values{"oauth_continue": {proof}}, http.StatusForbidden)

@@ -134,7 +134,10 @@ func TestIncomingOAuthConsentCommon(t *testing.T) {
 			form := url.Values{"csrf": {csrf}, "decision": {"approve"}, "catalog_stamp": {cabinetHiddenValue(t, body, "catalog_stamp")}}
 			for _, invalid := range [][]string{{"2:all"}, {"0:2"}, {"00:all"}, {"all", "all"}} {
 				form["allow"] = invalid
-				browser.post(path, form, http.StatusBadRequest)
+				body := browser.post(path, form, http.StatusBadRequest)
+				if !strings.Contains(body, "Код OAuth "+string(oauthQueryError)) {
+					t.Fatal("invalid policy choices did not give a local OAuth diagnostic")
+				}
 			}
 			consentCatalog(t, db, owner.ID, owned, `{"name":"added"}`, `{"name":"read"}`, `{"name":"write"}`)
 			form["allow"] = []string{ownedIndex + ":0"}

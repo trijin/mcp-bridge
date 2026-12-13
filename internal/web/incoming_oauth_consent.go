@@ -46,12 +46,12 @@ func (a *App) incomingConsent(w http.ResponseWriter, r *http.Request, handle str
 		return
 	}
 	if r.URL.ForceQuery || r.URL.RawQuery != "" {
-		a.fail(w, r, core.ErrInvalid)
+		a.failIncomingOAuth(w, r, core.ErrInvalid, oauthQueryError)
 		return
 	}
 	account, ok := a.CurrentAccount(r)
 	if !ok {
-		a.fail(w, r, core.ErrDenied)
+		a.failIncomingOAuth(w, r, core.ErrDenied, oauthAccessError)
 		return
 	}
 	ctx := r.Context()
@@ -59,7 +59,7 @@ func (a *App) incomingConsent(w http.ResponseWriter, r *http.Request, handle str
 	oauth := a.config.IncomingOAuth
 	request, err := oauth.Consent(ctx, session, handle)
 	if err != nil {
-		a.fail(w, r, err)
+		a.failIncomingOAuth(w, r, err, incomingOAuthFlowDiagnostic(err, oauthContinuationError))
 		return
 	}
 	if request.Automatic && !a.incomingAutoAuthority(r) {
@@ -67,7 +67,7 @@ func (a *App) incomingConsent(w http.ResponseWriter, r *http.Request, handle str
 		return
 	}
 	if request.Automatic && r.Method == http.MethodPost && !sameOriginAutoPost(r, oauth.Origin()) {
-		a.fail(w, r, core.ErrDenied)
+		a.failIncomingOAuth(w, r, core.ErrDenied, oauthAccessError)
 		return
 	}
 	data := incomingConsentPage{Action: incomingConsentPath + handle, ClientName: request.ClientName, Protected: request.LinkID != "", Automatic: request.Automatic}
@@ -75,7 +75,7 @@ func (a *App) incomingConsent(w http.ResponseWriter, r *http.Request, handle str
 	if r.Method == http.MethodPost {
 		approve, err = incomingConsentAction(r.PostForm, data.Protected)
 		if err != nil {
-			a.fail(w, r, err)
+			a.failIncomingOAuth(w, r, err, oauthQueryError)
 			return
 		}
 		if !approve || data.Protected {
@@ -120,7 +120,7 @@ func (a *App) incomingConsent(w http.ResponseWriter, r *http.Request, handle str
 			a.renderIncomingConsent(w, r, account, request, data, http.StatusConflict,
 				"Каталог подключений изменился. Проверьте текущий список и выберите права заново.")
 		} else if err != nil {
-			a.fail(w, r, err)
+			a.failIncomingOAuth(w, r, err, oauthQueryError)
 		} else {
 			a.completeIncomingConsent(w, r, account, session, handle, true, &policy, "")
 		}
@@ -321,7 +321,7 @@ func (a *App) completeIncomingConsent(w http.ResponseWriter, r *http.Request, ac
 		decision, err = oauth.DecideConsent(r.Context(), session, handle, approve, policy)
 	}
 	if err != nil {
-		a.fail(w, r, err)
+		a.failIncomingOAuth(w, r, err, incomingOAuthFlowDiagnostic(err, oauthContinuationError))
 		return
 	}
 	result := page{Title: "Доступ отклонён", Account: account}

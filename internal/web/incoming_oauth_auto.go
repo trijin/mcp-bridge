@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -27,28 +28,23 @@ func (a *App) autoAuthorizePurpose(csrf string) string {
 	return "auto-login\x00" + a.config.PublicBaseURL + "\x00" + csrf
 }
 
-func validAutoAuthorizeQuery(params url.Values) bool {
-	for key := range params {
-		switch key {
-		case "client_id", "redirect_uri", "resource", "response_type", "response_mode", "code_challenge", "code_challenge_method", "state", "scope":
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func (a *App) authorizeAutoRequest(w http.ResponseWriter, r *http.Request, raw, session, revision string) {
+func (a *App) authorizeAutoRequest(w http.ResponseWriter, r *http.Request, query authorizeQuery, session, revision string) {
 	if !a.incomingAutoAuthority(r) {
 		http.NotFound(w, r)
 		return
 	}
-	params, ok := parseAuthorizeQuery(raw)
-	q := incomingAuthorizeRequest(params)
+	if query.requestObject {
+		a.failIncomingOAuth(w, r, core.ErrInvalid, oauthQueryError)
+		return
+	}
+	q := incomingAuthorizeRequest(query.values)
 	oauth := a.config.IncomingOAuth
-	if !ok || !validAutoAuthorizeQuery(params) || authorizeRequestError(oauth, params, q) != "" ||
-		!core.ValidIncomingCIMDClientURL(q.ClientID) || !core.ValidIncomingCIMDCallback(q.RedirectURI) {
-		a.fail(w, r, core.ErrInvalid)
+	if _, diagnostic := authorizeRequestError(oauth, query.values, q); diagnostic != "" {
+		a.failIncomingOAuth(w, r, core.ErrInvalid, diagnostic)
+		return
+	}
+	if !core.ValidIncomingCIMDClientURL(q.ClientID) || !core.ValidIncomingCIMDCallback(q.RedirectURI) {
+		a.failIncomingOAuth(w, r, core.ErrInvalid, oauthClientError)
 		return
 	}
 	var account core.Account
@@ -57,7 +53,7 @@ func (a *App) authorizeAutoRequest(w http.ResponseWriter, r *http.Request, raw, 
 		var err error
 		account, err = a.db.Session(r.Context(), session)
 		if err != nil {
-			a.fail(w, r, err)
+			a.failIncomingOAuth(w, r, err, oauthAccessError)
 			return
 		}
 	} else if logged, ok := a.CurrentAccount(r); ok {
@@ -65,13 +61,13 @@ func (a *App) authorizeAutoRequest(w http.ResponseWriter, r *http.Request, raw, 
 	}
 	if session == "" {
 		csrf := a.ensureCSRF(w, r)
-		token := a.sealAuthorizePurpose(raw, a.autoAuthorizePurpose(csrf), revision)
+		token := a.sealAuthorizePurpose(query.continuation, a.autoAuthorizePurpose(csrf), revision)
 		a.loginPage(w, r, http.StatusOK, authForm{Next: "/", OAuthContinuation: token}, csrf, "")
 		return
 	}
 	token, err := oauth.PrepareAutoConsent(r.Context(), session, q, revision)
 	if err != nil {
-		a.fail(w, r, err)
+		a.failIncomingOAuth(w, r, err, incomingOAuthFlowDiagnostic(err, oauthAccessError))
 		return
 	}
 	var csrf string
@@ -98,20 +94,31 @@ func (a *App) incomingAutoContinue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !sameOriginAutoPost(r, oauth.Origin()) {
-		a.fail(w, r, core.ErrDenied)
+		a.failIncomingOAuth(w, r, core.ErrDenied, oauthAccessError)
 		return
 	}
 	if r.URL.RawQuery != "" || r.URL.ForceQuery || len(r.PostForm) != 2 ||
 		len(r.PostForm["csrf"]) != 1 || len(r.PostForm["oauth_continue"]) != 1 {
-		a.fail(w, r, core.ErrInvalid)
+		a.failIncomingOAuth(w, r, core.ErrInvalid, oauthContinuationError)
 		return
 	}
 	handle, err := oauth.ContinueAutoConsent(r.Context(), a.cookie(r, "bridge_session"), r.PostForm.Get("oauth_continue"))
 	if err != nil {
-		a.fail(w, r, err)
+		a.failIncomingOAuth(w, r, err, incomingOAuthFlowDiagnostic(err, oauthContinuationError))
 		return
 	}
 	incomingOAuthLocation(w, incomingConsentPath+handle)
+}
+
+func incomingOAuthFlowDiagnostic(err error, fallback oauthDiagnostic) oauthDiagnostic {
+	switch {
+	case errors.Is(err, core.ErrIncomingOAuthClient):
+		return oauthClientError
+	case errors.Is(err, core.ErrIncomingAutoCIMDBusy):
+		return oauthMetadataError
+	default:
+		return fallback
+	}
 }
 
 func sameOriginAutoPost(r *http.Request, origin string) bool {

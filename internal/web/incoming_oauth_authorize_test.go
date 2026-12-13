@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"html"
 	"net/http"
 	"net/http/httptest"
@@ -41,7 +42,7 @@ func TestIncomingCIMDAuthorizeDoesNotReturnErrorToRevokedCallback(t *testing.T) 
 	request := httptest.NewRequestWithContext(ctx, http.MethodGet, incomingAuthorizePath, nil)
 	q := core.IncomingOAuthRequest{ClientID: id, RedirectURI: testAuthorizeRedirect, State: testAuthorizeState, CIMDGeneration: pin.Generation}
 	active := httptest.NewRecorder()
-	app.failIncomingAuthorize(active, request, q, core.ErrDenied, "access_denied")
+	app.failIncomingAuthorize(active, request, q, core.ErrDenied, "access_denied", oauthAccessError)
 	if active.Code != http.StatusSeeOther || !strings.HasPrefix(active.Header().Get("Location"), testAuthorizeRedirect+"&") {
 		t.Fatal("active callback did not receive the normal error")
 	}
@@ -53,7 +54,7 @@ func TestIncomingCIMDAuthorizeDoesNotReturnErrorToRevokedCallback(t *testing.T) 
 		t.Fatal(err)
 	}
 	revoked := httptest.NewRecorder()
-	app.failIncomingAuthorize(revoked, request, q, core.ErrDenied, "access_denied")
+	app.failIncomingAuthorize(revoked, request, q, core.ErrDenied, "access_denied", oauthAccessError)
 	if revoked.Code != http.StatusBadRequest || revoked.Header().Get("Location") != "" || strings.Contains(revoked.Body.String(), "client.example") {
 		t.Fatal("revoked callback received an authorization error")
 	}
@@ -83,6 +84,108 @@ func authorizeValues(resource string) url.Values {
 		"client_id": {"fixture"}, "redirect_uri": {testAuthorizeRedirect}, "resource": {resource},
 		"code_challenge": {"47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"}, "code_challenge_method": {"S256"},
 		"state": {testAuthorizeState},
+	}
+}
+
+func TestIncomingAuthorizeFiltersHintsAndDiagnosesLocalErrors(t *testing.T) {
+	db := cabinetDB(t, "sqlite", "")
+	oauth, err := db.NewIncomingOAuthWithAutoCIMD(cabinetOrigin, []core.IncomingOAuthClient{
+		{ID: "fixture", Name: "Fixture", RedirectURIs: []string{testAuthorizeRedirect}},
+	}, func(context.Context, string) core.IncomingAutoCIMDResult {
+		t.Fatal("authorize GET started a metadata load")
+		return core.IncomingAutoCIMDResult{}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetIncomingAutoCIMD(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(db, Config{PublicBaseURL: cabinetOrigin, IncomingOAuth: oauth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(raw string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, httptest.NewRequest(http.MethodGet, cabinetOrigin+incomingAuthorizePath+"?"+raw, nil))
+		return w
+	}
+	const marker = "ignored-private-value"
+	for _, id := range []string{"fixture", autoBrowserClient} {
+		q := autoBrowserQuery(cabinetOrigin+"/mcp", id)
+		want := q.Encode()
+		q.Set("ui_locales", "ru-RU")
+		q.Set("id_token_hint", marker)
+		q.Set("unknown_hint", marker)
+		response := get(q.Encode())
+		body := response.Body.String()
+		if response.Code != http.StatusOK || strings.Contains(body, marker) {
+			t.Fatal("optional OAuth hints prevented or leaked into login")
+		}
+		token := cabinetHiddenValue(t, body, "oauth_continue")
+		csrf := cabinetToken(t, body)
+		if id == autoBrowserClient {
+			csrf = app.autoAuthorizePurpose(csrf)
+		}
+		raw, _ := app.openAuthorizePurpose(token, csrf)
+		if raw != want {
+			t.Fatal("login continuation did not preserve exactly the supported fields")
+		}
+	}
+
+	for _, tc := range []struct {
+		name, key, value, suffix string
+		code                     oauthDiagnostic
+	}{
+		{name: "unknown duplicate", suffix: "ui_locales=ru-RU&%75i_locales=en", code: oauthQueryError},
+		{name: "unknown bad encoding", suffix: "unknown=%", code: oauthQueryError},
+		{name: "oversized unknown", suffix: "unknown=" + strings.Repeat("x", maxAuthorizeQuery), code: oauthQueryError},
+		{name: "request object", key: "request", value: marker, code: oauthQueryError},
+		{name: "request object URL", key: "request_uri", value: "https://client.example/" + marker, code: oauthQueryError},
+		{name: "client", key: "client_id", value: marker, code: oauthClientError},
+		{name: "callback", key: "redirect_uri", value: "http://client.example/" + marker, code: oauthClientError},
+		{name: "resource", key: "resource", value: marker, code: oauthResourceError},
+		{name: "pkce", key: "code_challenge", value: marker, code: oauthPKCEError},
+		{name: "state", key: "state", value: marker + "\n", code: oauthStateError},
+		{name: "scope", key: "scope", value: marker, code: oauthScopeError},
+		{name: "response type", key: "response_type", value: marker, code: oauthResponseError},
+		{name: "response mode", key: "response_mode", value: marker, code: oauthResponseError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := autoBrowserQuery(cabinetOrigin+"/mcp", autoBrowserClient)
+			if tc.key != "" {
+				q.Set(tc.key, tc.value)
+			}
+			response := get(q.Encode() + "&" + tc.suffix)
+			if response.Code != http.StatusBadRequest || response.Header().Get("Location") != "" ||
+				!strings.Contains(response.Body.String(), "Код OAuth "+string(tc.code)) || strings.Contains(response.Body.String(), marker) {
+				t.Fatalf("want local 400 with %s and no request values, got %d", tc.code, response.Code)
+			}
+		})
+	}
+
+	response := httptest.NewRecorder()
+	form := url.Values{"oauth_continue": {marker}, "csrf": {"fixture-csrf"}}
+	req := httptest.NewRequest(http.MethodPost, cabinetOrigin+"/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", cabinetOrigin)
+	req.AddCookie(&http.Cookie{Name: app.cookieName("bridge_csrf"), Value: "fixture-csrf"})
+	app.ServeHTTP(response, req)
+	if response.Code != http.StatusBadRequest || response.Header().Get("Location") != "" ||
+		!strings.Contains(response.Body.String(), "Код OAuth "+string(oauthContinuationError)) || strings.Contains(response.Body.String(), marker) {
+		t.Fatal("invalid login continuation did not give a private local diagnostic")
+	}
+	for _, path := range []string{incomingAutoContinuePath, incomingConsentPath + strings.Repeat("a", 42) + "A"} {
+		response := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, cabinetOrigin+path, strings.NewReader("unknown="+marker+"%"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", cabinetOrigin)
+		app.ServeHTTP(response, req)
+		if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "Код OAuth "+string(oauthQueryError)) ||
+			strings.Contains(response.Body.String(), marker) {
+			t.Fatal("malformed OAuth form did not give a private local diagnostic")
+		}
 	}
 }
 

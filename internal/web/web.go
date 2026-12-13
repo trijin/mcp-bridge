@@ -49,6 +49,7 @@ type page struct {
 	OAuthURL, OAuthHost, OAuthCallbackMessage string
 	OAuthCallbackHref                         template.HTMLAttr
 	OAuthContinue                             string
+	OAuthErrorCode                            oauthDiagnostic
 	Account                                   core.Account
 	Data                                      any
 }
@@ -156,6 +157,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if r.Method == http.MethodPost {
+		oauthForm := a.authorizeSeal != nil && (consentHandle != "" || r.URL.EscapedPath() == incomingAutoContinuePath)
 		if err := a.csrfOrigin.Check(r); err != nil {
 			http.Error(w, "Форма отправлена с другого сайта.", http.StatusForbidden)
 			return
@@ -167,12 +169,21 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "Форма превышает допустимый размер.", http.StatusRequestEntityTooLarge)
 				return
 			}
-			a.fail(w, r, core.ErrInvalid)
+			if oauthForm {
+				a.failIncomingOAuth(w, r, core.ErrInvalid, oauthQueryError)
+			} else {
+				a.fail(w, r, core.ErrInvalid)
+			}
 			return
 		}
 		csrf := a.cookie(r, "bridge_csrf")
 		if csrf == "" || subtle.ConstantTimeCompare([]byte(csrf), []byte(r.PostForm.Get("csrf"))) != 1 {
-			a.render(w, r, http.StatusForbidden, "message", page{Title: "Форма устарела", Error: "Обновите страницу и отправьте форму снова."})
+			p := page{Title: "Форма устарела", Error: "Обновите страницу и отправьте форму снова."}
+			oauthLogin := a.authorizeSeal != nil && r.URL.EscapedPath() == "/login" && r.PostForm.Has("oauth_continue")
+			if oauthForm || oauthLogin {
+				p.OAuthErrorCode = oauthContinuationError
+			}
+			a.render(w, r, http.StatusForbidden, "message", p)
 			return
 		}
 	}

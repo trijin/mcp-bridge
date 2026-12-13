@@ -1,4 +1,5 @@
 {{define "content"}}
+{{if .OAuthErrorCode}}<p>Код OAuth {{.OAuthErrorCode}}</p>{{end}}
 {{if .OAuthContinue}}
 <form class="panel stack" action="/oauth/authorize/continue" method="post">
   <p>Клиент MCP на {{.OAuthHost}}</p>
