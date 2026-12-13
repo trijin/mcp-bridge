@@ -435,6 +435,10 @@ func incomingListTools(a Access, version string) *incomingToolList {
 				continue
 			}
 			fields["name"], _ = json.Marshal(incomingToolAlias(prefix, name))
+			// Clients authenticate to this endpoint. Upstream OAuth schemes
+			// describe the separate connection owned by the account.
+			delete(fields, "securitySchemes")
+			deleteIncomingMetaField(fields, "securitySchemes")
 			if version < incomingStructuredVersion || (version < incomingStatelessVersion && !incomingObjectSchema(fields["outputSchema"])) {
 				delete(fields, "outputSchema")
 			}
@@ -448,6 +452,19 @@ func incomingObjectSchema(raw json.RawMessage) bool {
 	var fields map[string]json.RawMessage
 	var kind string
 	return json.Unmarshal(raw, &fields) == nil && json.Unmarshal(fields["type"], &kind) == nil && kind == "object"
+}
+
+func deleteIncomingMetaField(fields map[string]json.RawMessage, key string) {
+	var meta map[string]json.RawMessage
+	if json.Unmarshal(fields["_meta"], &meta) != nil || meta[key] == nil {
+		return
+	}
+	delete(meta, key)
+	if len(meta) == 0 {
+		delete(fields, "_meta")
+		return
+	}
+	fields["_meta"], _ = json.Marshal(meta)
 }
 
 func incomingFindTool(a Access, alias string) (Upstream, string, error) {
@@ -478,6 +495,9 @@ func incomingResult(raw json.RawMessage, result *mcp.CallToolResult, version str
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
 		return nil, errUpstream
 	}
+	// An upstream tool error must not trigger authentication to that upstream
+	// from the incoming client. Bridge challenges at the HTTP boundary.
+	deleteIncomingMetaField(fields, "mcp/www_authenticate")
 	if version >= incomingStatelessVersion {
 		fields["resultType"] = json.RawMessage(`"complete"`)
 	} else {
