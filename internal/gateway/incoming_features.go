@@ -362,7 +362,19 @@ func (h *incomingHandler) readFeature(ctx, upstreamCtx context.Context, id incom
 	return fields, nil
 }
 
-type featureListCall func(context.Context, *mcp.ClientSession, string) error
+type featureListSpec struct {
+	field, itemKey string
+	call           func(context.Context, *mcp.ClientSession, string) error
+}
+
+var promptFeatureList = featureListSpec{
+	field:   "prompts",
+	itemKey: "name",
+	call: func(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
+		_, err := cs.ListPrompts(ctx, &mcp.ListPromptsParams{Cursor: cursor})
+		return err
+	},
+}
 
 func listResourceTemplates(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
 	_, err := cs.ListResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{Cursor: cursor})
@@ -372,32 +384,30 @@ func listResourceTemplates(ctx context.Context, cs *mcp.ClientSession, cursor st
 func (h *incomingHandler) listFeatures(ctx, upstreamCtx context.Context, id incomingIdentity, a Access,
 	version string, req mcp.Request, responses *responseReader,
 ) (mcp.Result, error) {
-	var field, itemKey, cursor string
-	var call featureListCall
+	var spec featureListSpec
+	var cursor string
 	switch r := req.(type) {
 	case *mcp.ListResourcesRequest:
-		field, itemKey = "resources", "uri"
+		spec = featureListSpec{
+			field:   "resources",
+			itemKey: "uri",
+			call: func(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
+				_, err := cs.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
+				return err
+			},
+		}
 		if r.Params != nil {
 			cursor = r.Params.Cursor
-		}
-		call = func(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
-			_, err := cs.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
-			return err
 		}
 	case *mcp.ListResourceTemplatesRequest:
-		field, itemKey = "resourceTemplates", "uriTemplate"
+		spec = featureListSpec{field: "resourceTemplates", itemKey: "uriTemplate", call: listResourceTemplates}
 		if r.Params != nil {
 			cursor = r.Params.Cursor
 		}
-		call = listResourceTemplates
 	case *mcp.ListPromptsRequest:
-		field, itemKey = "prompts", "name"
+		spec = promptFeatureList
 		if r.Params != nil {
 			cursor = r.Params.Cursor
-		}
-		call = func(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
-			_, err := cs.ListPrompts(ctx, &mcp.ListPromptsParams{Cursor: cursor})
-			return err
 		}
 	default:
 		return nil, errIncomingFeature
@@ -406,100 +416,102 @@ func (h *incomingHandler) listFeatures(ctx, upstreamCtx context.Context, id inco
 		return nil, errIncomingDenied
 	}
 	items := make(map[string]featureFields)
-	aliases := make([]string, 0)
 	for _, u := range a.Upstreams {
 		if !u.ResourcesAndPrompts {
 			continue
 		}
-		err := h.featurePages(ctx, upstreamCtx, id, u, responses, call, func(fields featureFields) error {
-			var page []featureFields
-			if json.Unmarshal(fields[field], &page) != nil || page == nil || len(page) > incomingFeatureLimit-len(items) {
-				return errIncomingFeature
-			}
-			for _, item := range page {
-				name := item.string(itemKey)
-				if name == "" {
-					return errIncomingFeature
-				}
-				switch itemKey {
-				case "uri":
-					if err := item.rewriteURI(itemKey, u.ID); err != nil {
-						return err
-					}
-				case "uriTemplate":
-					item.setString(itemKey, incomingResourceScheme(u.ID)+name)
-				case "name":
-					item.setString(itemKey, incomingNamespace(u.ID)+base64.RawURLEncoding.EncodeToString([]byte(name)))
-				}
-				alias := item.string(itemKey)
-				if _, duplicate := items[alias]; duplicate {
-					return errIncomingFeature
-				}
-				items[alias] = item
-				aliases = append(aliases, alias)
-			}
-			return nil
-		})
+		contribution, err := h.collectFeatureList(ctx, upstreamCtx, id, u, responses, spec, incomingFeatureLimit, incomingFeatureLimit-len(items))
 		if err != nil {
 			return nil, err
 		}
+		for alias, item := range contribution {
+			if _, duplicate := items[alias]; duplicate {
+				return nil, errIncomingFeature
+			}
+			items[alias] = item
+		}
 	}
-	slices.Sort(aliases)
-	ordered := make([]featureFields, 0, len(aliases))
-	for _, alias := range aliases {
+	ordered := make([]featureFields, 0, len(items))
+	for _, alias := range slices.Sorted(maps.Keys(items)) {
 		ordered = append(ordered, items[alias])
 	}
 	data, err := json.Marshal(ordered)
 	if err != nil {
 		return nil, errIncomingFeature
 	}
-	return incomingFeatureResult(featureFields{field: data}, version, true)
+	return incomingFeatureResult(featureFields{spec.field: data}, version, true)
 }
 
-func (h *incomingHandler) featurePages(ctx, upstreamCtx context.Context, id incomingIdentity, u Upstream,
-	responses *responseReader, call featureListCall, appendPage func(featureFields) error,
-) error {
+// collectFeatureList returns only a complete contribution using the caller's
+// response budget. A caller publishing a snapshot must recheck access after
+// collection, at the point where it commits the result.
+func (h *incomingHandler) collectFeatureList(ctx, upstreamCtx context.Context, id incomingIdentity, u Upstream,
+	responses *responseReader, spec featureListSpec, maxPages, maxItems int,
+) (map[string]featureFields, error) {
 	if err := h.freshFeature(ctx, id, u, true); err != nil {
-		return err
+		return nil, err
 	}
 	u, err := h.prepareUpstream(ctx, id, u)
 	if err != nil {
-		return errIncomingFeature
+		return nil, errIncomingFeature
 	}
 	cs, err := h.featureSession(upstreamCtx, u, responses)
 	if err != nil {
-		return errIncomingFeature
+		return nil, errIncomingFeature
 	}
 	defer cs.Close()
 	if !featureSupported(cs, responses.method) {
-		return h.freshFeature(ctx, id, u, false)
+		return nil, h.freshFeature(ctx, id, u, false)
 	}
+	items := make(map[string]featureFields)
 	cursors := make(map[string]bool)
 	var cursor *string
-	for len(cursors) < incomingFeatureLimit {
+	for len(cursors) < maxPages {
 		if err := h.freshFeature(ctx, id, u, false); err != nil {
-			return err
+			return nil, err
 		}
-		if err := call(upstreamCtx, cs, responses.requestCursor(responses.method, cursor)); err != nil {
-			return errIncomingFeature
+		if err := spec.call(upstreamCtx, cs, responses.requestCursor(responses.method, cursor)); err != nil {
+			return nil, errIncomingFeature
 		}
 		fields, next, err := featurePage(responses.take())
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err := appendPage(fields); err != nil {
-			return err
+		var page []featureFields
+		if json.Unmarshal(fields[spec.field], &page) != nil || page == nil || len(page) > maxItems-len(items) {
+			return nil, errIncomingFeature
+		}
+		for _, item := range page {
+			name := item.string(spec.itemKey)
+			if name == "" {
+				return nil, errIncomingFeature
+			}
+			switch spec.itemKey {
+			case "uri":
+				if err := item.rewriteURI(spec.itemKey, u.ID); err != nil {
+					return nil, err
+				}
+			case "uriTemplate":
+				item.setString(spec.itemKey, incomingResourceScheme(u.ID)+name)
+			case "name":
+				item.setString(spec.itemKey, incomingNamespace(u.ID)+base64.RawURLEncoding.EncodeToString([]byte(name)))
+			}
+			alias := item.string(spec.itemKey)
+			if _, duplicate := items[alias]; duplicate {
+				return nil, errIncomingFeature
+			}
+			items[alias] = item
 		}
 		if next == nil {
-			return nil
+			return items, nil
 		}
 		if cursors[*next] {
-			return errIncomingFeature
+			return nil, errIncomingFeature
 		}
 		cursors[*next] = true
 		cursor = next
 	}
-	return errIncomingFeature
+	return nil, errIncomingFeature
 }
 
 type incomingRawFeature struct {

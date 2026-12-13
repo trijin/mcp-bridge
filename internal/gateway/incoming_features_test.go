@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -377,6 +378,138 @@ func TestIncomingFeaturePolicyAndFreshness(t *testing.T) {
 	}
 	if _, err := cs.ListResources(ctx, &mcp.ListResourcesParams{Cursor: "caller-cursor"}); err == nil || f.calls.Load() != 3 {
 		t.Fatal("caller cursor reached upstream")
+	}
+}
+
+func TestIncomingFeatureSingleUpstreamPrompts(t *testing.T) {
+	const first = `{"resultType":"complete","nextCursor":"","prompts":[{"name":"résumé.prompt","_meta":{"precise":9007199254740995}}]}`
+	const last = `{"resultType":"complete","prompts":[{"name":"other"}]}`
+	for _, driver := range []string{"sqlite", "postgres"} {
+		t.Run(driver, func(t *testing.T) {
+			dsn := filepath.Join(t.TempDir(), "feature.sqlite")
+			if driver == "postgres" {
+				dsn = catalogTestPostgres(t)
+			}
+			db, err := core.Open(t.Context(), core.Config{Driver: driver, DSN: dsn, Key: make([]byte, 32)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { db.Close() })
+			account, err := db.Register(t.Context(), "owner", "test-password-owner", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetSettings(t.Context(), account.ID, core.Settings{
+				Registration: "open", PrivateMode: "selected", AllowedCIDRs: []string{"127.0.0.1/32"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			h := NewMCPHandler(CoreBackend{DB: db}, "").(*incomingHandler)
+			for _, tc := range []struct {
+				name           string
+				pages          []string
+				pageLimit      int
+				itemLimit      int
+				responseBudget int
+				revoke, cancel bool
+				ordinaryList   bool
+				calls          int32
+				want           error
+			}{
+				{name: "complete", pages: []string{first, last}, pageLimit: 2, itemLimit: 2, responseBudget: maxResponseSize, calls: 2},
+				{name: "missing-capability", pageLimit: 2, itemLimit: 2, responseBudget: maxResponseSize},
+				{name: "page-limit", pages: []string{first, last}, pageLimit: 1, itemLimit: 2, responseBudget: maxResponseSize, calls: 1, want: errIncomingFeature},
+				{name: "item-limit", pages: []string{first, last}, pageLimit: 2, itemLimit: 1, responseBudget: maxResponseSize, calls: 2, want: errIncomingFeature},
+				{name: "response-budget", pages: []string{first, last}, pageLimit: 2, itemLimit: 2, responseBudget: len(first), calls: 2, want: errIncomingFeature},
+				{name: "duplicate", pages: []string{first, `{"prompts":[{"name":"résumé.prompt"}]}`}, pageLimit: 2, itemLimit: 2, responseBudget: maxResponseSize, calls: 2, want: errIncomingFeature},
+				{name: "revoke-before-next-page", pages: []string{first, last}, pageLimit: 2, itemLimit: 2, responseBudget: maxResponseSize, revoke: true, calls: 1, want: errIncomingDenied},
+				{name: "revoke-after-final-page-dispatch", pages: []string{last}, revoke: true, ordinaryList: true, calls: 1},
+				{name: "cancel-during-page", pages: []string{first, last}, pageLimit: 2, itemLimit: 2, responseBudget: maxResponseSize, cancel: true, calls: 1, want: errIncomingFeature},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx := t.Context()
+					upstreamCtx, cancel := context.WithCancel(ctx)
+					defer cancel()
+					caps := &mcp.ServerCapabilities{}
+					if tc.pages != nil {
+						caps.Prompts = &mcp.PromptCapabilities{}
+					}
+					s := mcp.NewServer(implementation, &mcp.ServerOptions{Capabilities: caps})
+					var calls atomic.Int32
+					var revoke atomic.Pointer[func()]
+					s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+						return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+							if method != "prompts/list" {
+								return next(ctx, method, req)
+							}
+							page := int(calls.Add(1)) - 1
+							if page >= len(tc.pages) {
+								t.Error("unexpected page")
+								return nil, errIncomingFeature
+							}
+							if page == 0 && tc.revoke {
+								(*revoke.Load())()
+							}
+							if page == 0 && tc.cancel {
+								cancel()
+							}
+							return &incomingRawFeature{raw: json.RawMessage(tc.pages[page])}, nil
+						}
+					})
+					server := httptest.NewServer(mcp.NewStreamableHTTPHandler(
+						func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true}))
+					t.Cleanup(server.Close)
+					u := featureTestUpstream(t, db, account.ID, "streamable", server.URL)
+					g := incomingGrant(t, db, account.ID, "token", false, core.Policy{
+						Upstreams: map[string]core.Selection{u.ID: {ResourcesAndPrompts: true}},
+					})
+					removeAccess := func() {
+						withdrawn := g
+						withdrawn.Policy = core.Policy{}
+						if _, err := db.SaveGrant(ctx, account.ID, withdrawn); err != nil {
+							t.Error(err)
+						}
+					}
+					revoke.Store(&removeAccess)
+					if tc.ordinaryList {
+						proxy := httptest.NewServer(h)
+						t.Cleanup(proxy.Close)
+						cs := incomingMCPClient(t, proxy.URL+"/mcp", g.Secret, "streamable-2026", nil)
+						result, err := cs.ListPrompts(ctx, nil)
+						alias := incomingNamespace(u.ID) + base64.RawURLEncoding.EncodeToString([]byte("other"))
+						if err != nil || len(result.Prompts) != 1 || result.Prompts[0].Name != alias {
+							t.Fatalf("the already-dispatched page did not return its full contribution: %v, %v", result, err)
+						}
+						result, err = cs.ListPrompts(ctx, nil)
+						if err != nil || len(result.Prompts) != 0 || calls.Load() != tc.calls {
+							t.Fatalf("later list did not honor the revoked access: %v, %v, %d upstream calls", result, err, calls.Load())
+						}
+						return
+					}
+					id := incomingIdentity{bearer: g.Secret, account: account.ID, grant: g.ID, path: "/mcp"}
+					a, err := h.resolve(ctx, id)
+					if err != nil || len(a.Upstreams) != 1 {
+						t.Fatalf("resolve: %d upstreams, %v", len(a.Upstreams), err)
+					}
+					responses := &responseReader{method: "prompts/list", remaining: tc.responseBudget}
+					items, err := h.collectFeatureList(ctx, upstreamCtx, id, a.Upstreams[0], responses, promptFeatureList, tc.pageLimit, tc.itemLimit)
+					if !errors.Is(err, tc.want) || calls.Load() != tc.calls {
+						t.Fatalf("got %d upstream calls and %v, want %d and %v", calls.Load(), err, tc.calls, tc.want)
+					}
+					if tc.name != "complete" {
+						if items != nil {
+							t.Fatal("returned a partial or unsupported contribution")
+						}
+						return
+					}
+					alias := incomingNamespace(u.ID) + base64.RawURLEncoding.EncodeToString([]byte(featureTestPrompt))
+					if len(items) != 2 || items[alias].string("name") != alias ||
+						string(exactFeatureObject(items[alias]["_meta"])["precise"]) != "9007199254740995" {
+						t.Fatalf("unexpected normalized contribution: %v", items)
+					}
+				})
+			}
+		})
 	}
 }
 
