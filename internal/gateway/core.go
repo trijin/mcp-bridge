@@ -30,7 +30,7 @@ func (b CoreBackend) NetworkPolicy(ctx context.Context) (NetworkPolicy, error) {
 	if err != nil {
 		return NetworkPolicy{}, err
 	}
-	p := NetworkPolicy{AllowPrivate: s.PrivateMode == "all"}
+	p := NetworkPolicy{Revision: s.NetworkRevision, AllowPrivate: s.PrivateMode == "all"}
 	if s.PrivateMode == "selected" || s.PrivateMode == "all" {
 		for _, v := range s.AllowedCIDRs {
 			n, err := netip.ParsePrefix(v)

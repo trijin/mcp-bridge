@@ -23,6 +23,10 @@ type oauthRefreshTarget struct {
 	owner, id string
 }
 
+// A background poll can stop waiting without releasing its work slot before
+// the shared refresh finishes. Ordinary callers only use their own deadline.
+type oauthRefreshObserverKey struct{}
+
 // The table contains only in-flight refreshes within this process. No lock is
 // held during directory/HTTP/database work, and canceled callers stop waiting.
 var oauthRefreshFlights = struct {
@@ -116,6 +120,9 @@ func (b CoreBackend) waitForOAuthRefresh(ctx context.Context, owner string, expe
 		oauthRefreshFlights.active[key] = done
 	}
 	oauthRefreshFlights.Unlock()
+	if observe, ok := ctx.Value(oauthRefreshObserverKey{}).(func(<-chan struct{})); ok {
+		observe(done)
+	}
 	if start {
 		go func() {
 			defer func() {

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -34,6 +35,7 @@ var (
 	errIncomingCapability    = &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "подключение не поддерживает эту возможность MCP"}
 	errIncomingPromptParams  = &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "промпт или его аргументы недоступны"}
 	errIncomingPromptContent = &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "тип содержимого промпта недоступен в этой версии MCP"}
+	errFeatureListLimit      = errors.New("превышен предел обхода списка MCP")
 )
 
 // The RFC 3986 IPvFuture syntax is valid in a URI authority, but net/url
@@ -202,6 +204,10 @@ func (h *incomingHandler) incomingFeature(ctx context.Context, id incomingIdenti
 }
 
 func (h *incomingHandler) featureSession(ctx context.Context, u Upstream, responses *responseReader) (*mcp.ClientSession, error) {
+	return connectFeatureSession(ctx, h.client, u, responses)
+}
+
+func connectFeatureSession(ctx context.Context, httpClient *http.Client, u Upstream, responses *responseReader) (*mcp.ClientSession, error) {
 	if ctx.Err() != nil {
 		return nil, errIncomingFeature
 	}
@@ -210,7 +216,7 @@ func (h *incomingHandler) featureSession(ctx context.Context, u Upstream, respon
 		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
 	})
 	client.AddSendingMiddleware(uncachedCatalogPages)
-	return openSession(ctx, h.client, u, client, nil, false, responses)
+	return openSession(ctx, httpClient, u, client, nil, false, responses)
 }
 
 func featureSupported(cs *mcp.ClientSession, method string) bool {
@@ -363,11 +369,13 @@ func (h *incomingHandler) readFeature(ctx, upstreamCtx context.Context, id incom
 }
 
 type featureListSpec struct {
+	method         string
 	field, itemKey string
 	call           func(context.Context, *mcp.ClientSession, string) error
 }
 
 var promptFeatureList = featureListSpec{
+	method:  "prompts/list",
 	field:   "prompts",
 	itemKey: "name",
 	call: func(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
@@ -389,6 +397,7 @@ func (h *incomingHandler) listFeatures(ctx, upstreamCtx context.Context, id inco
 	switch r := req.(type) {
 	case *mcp.ListResourcesRequest:
 		spec = featureListSpec{
+			method:  "resources/list",
 			field:   "resources",
 			itemKey: "uri",
 			call: func(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
@@ -400,7 +409,7 @@ func (h *incomingHandler) listFeatures(ctx, upstreamCtx context.Context, id inco
 			cursor = r.Params.Cursor
 		}
 	case *mcp.ListResourceTemplatesRequest:
-		spec = featureListSpec{field: "resourceTemplates", itemKey: "uriTemplate", call: listResourceTemplates}
+		spec = featureListSpec{method: "resources/templates/list", field: "resourceTemplates", itemKey: "uriTemplate", call: listResourceTemplates}
 		if r.Params != nil {
 			cursor = r.Params.Cursor
 		}
@@ -448,29 +457,57 @@ func (h *incomingHandler) listFeatures(ctx, upstreamCtx context.Context, id inco
 func (h *incomingHandler) collectFeatureList(ctx, upstreamCtx context.Context, id incomingIdentity, u Upstream,
 	responses *responseReader, spec featureListSpec, maxPages, maxItems int,
 ) (map[string]featureFields, error) {
-	if err := h.freshFeature(ctx, id, u, true); err != nil {
+	items, err := h.collectFeatureListWith(ctx, upstreamCtx, id, u, responses, spec, maxPages, maxItems, h.client, nil)
+	if errors.Is(err, errFeatureListLimit) {
+		return nil, errIncomingFeature
+	}
+	return items, err
+}
+
+func (h *incomingHandler) collectFeatureListWith(ctx, upstreamCtx context.Context, id incomingIdentity, u Upstream,
+	responses *responseReader, spec featureListSpec, maxPages, maxItems int, client *http.Client,
+	guard func(context.Context, Upstream) error,
+) (map[string]featureFields, error) {
+	if responses.method != spec.method {
+		return nil, errIncomingFeature
+	}
+	check := func(ctx context.Context, u Upstream, allowRotatedOAuth bool) error {
+		if guard != nil {
+			return guard(ctx, u)
+		}
+		return h.freshFeature(ctx, id, u, allowRotatedOAuth)
+	}
+	if err := check(ctx, u, true); err != nil {
 		return nil, err
 	}
 	u, err := h.prepareUpstream(ctx, id, u)
 	if err != nil {
 		return nil, errIncomingFeature
 	}
-	cs, err := h.featureSession(upstreamCtx, u, responses)
+	if guard != nil {
+		if err := guard(ctx, u); err != nil {
+			return nil, err
+		}
+	}
+	cs, err := connectFeatureSession(upstreamCtx, client, u, responses)
 	if err != nil {
 		return nil, errIncomingFeature
 	}
 	defer cs.Close()
 	if !featureSupported(cs, responses.method) {
-		return nil, h.freshFeature(ctx, id, u, false)
+		return nil, check(ctx, u, false)
 	}
 	items := make(map[string]featureFields)
 	cursors := make(map[string]bool)
 	var cursor *string
 	for len(cursors) < maxPages {
-		if err := h.freshFeature(ctx, id, u, false); err != nil {
+		if err := check(ctx, u, false); err != nil {
 			return nil, err
 		}
 		if err := spec.call(upstreamCtx, cs, responses.requestCursor(responses.method, cursor)); err != nil {
+			if responses.exceededBudget() {
+				return nil, errFeatureListLimit
+			}
 			return nil, errIncomingFeature
 		}
 		fields, next, err := featurePage(responses.take())
@@ -478,8 +515,11 @@ func (h *incomingHandler) collectFeatureList(ctx, upstreamCtx context.Context, i
 			return nil, err
 		}
 		var page []featureFields
-		if json.Unmarshal(fields[spec.field], &page) != nil || page == nil || len(page) > maxItems-len(items) {
+		if json.Unmarshal(fields[spec.field], &page) != nil || page == nil {
 			return nil, errIncomingFeature
+		}
+		if len(page) > maxItems-len(items) {
+			return nil, errFeatureListLimit
 		}
 		for _, item := range page {
 			name := item.string(spec.itemKey)
@@ -511,7 +551,7 @@ func (h *incomingHandler) collectFeatureList(ctx, upstreamCtx context.Context, i
 		cursors[*next] = true
 		cursor = next
 	}
-	return nil, errIncomingFeature
+	return nil, errFeatureListLimit
 }
 
 type incomingRawFeature struct {

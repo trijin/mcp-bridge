@@ -12,6 +12,7 @@ import (
 )
 
 type NetworkPolicy struct {
+	Revision     uint64
 	AllowPrivate bool
 	Allowed      []netip.Prefix
 }

@@ -22,7 +22,10 @@ type Account struct {
 type Settings struct {
 	Registration, PrivateMode string
 	AllowedCIDRs              []string
+	NetworkRevision           uint64 `json:",omitempty"`
 }
+
+const defaultSettingsJSON = `{"Registration":"closed","PrivateMode":"deny"}`
 
 func account(ctx context.Context, db executor, id string) (a Account, err error) {
 	err = db.QueryRowContext(ctx, "SELECT id,login,admin,blocked FROM bridge_accounts WHERE id=$1", id).Scan(&a.ID, &a.Login, &a.Admin, &a.Blocked)
@@ -79,24 +82,36 @@ func (s *Core) setSettings(ctx context.Context, actor string, v Settings, expect
 			}
 		}
 	}
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
 	return s.write(ctx, func(tx *sql.Tx) error {
+		// Serialize settings writes across Core instances. Acquire the write
+		// lock before reading so SQLite never upgrades a stale read transaction.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO bridge_config (id,value)
+			VALUES ('settings',$1) ON CONFLICT(id) DO UPDATE SET value=bridge_config.value`, defaultSettingsJSON); err != nil {
+			return err
+		}
 		if err := requireAdmin(ctx, tx, actor); err != nil {
 			return err
 		}
-		if expected != nil {
-			current, err := settings(ctx, tx)
-			if err != nil {
-				return err
-			}
-			if current.Registration != expected.Registration || current.PrivateMode != expected.PrivateMode || !slices.Equal(current.AllowedCIDRs, expected.AllowedCIDRs) {
+		current, err := settings(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if expected != nil && (current.Registration != expected.Registration || current.PrivateMode != expected.PrivateMode ||
+			current.NetworkRevision != expected.NetworkRevision || !slices.Equal(current.AllowedCIDRs, expected.AllowedCIDRs)) {
+			return ErrConflict
+		}
+		v.NetworkRevision = current.NetworkRevision
+		if v.PrivateMode != current.PrivateMode || !slices.Equal(v.AllowedCIDRs, current.AllowedCIDRs) {
+			if v.NetworkRevision == ^uint64(0) {
 				return ErrConflict
 			}
+			v.NetworkRevision++
 		}
-		_, err := tx.ExecContext(ctx, "INSERT INTO bridge_config (id,value) VALUES ('settings',$1) ON CONFLICT(id) DO UPDATE SET value=excluded.value", string(raw))
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE bridge_config SET value=$1 WHERE id='settings'", string(raw))
 		return err
 	})
 }

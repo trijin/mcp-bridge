@@ -204,6 +204,7 @@ type responseReader struct {
 	mu                sync.Mutex
 	toolCallAllowed   bool
 	remaining         int
+	budgetExceeded    bool
 	result            json.RawMessage
 	version           atomic.Pointer[string]
 	emptyCursorMethod string
@@ -220,6 +221,12 @@ func (r *responseReader) take() json.RawMessage {
 	result := r.result
 	r.result = nil
 	return result
+}
+
+func (r *responseReader) exceededBudget() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.budgetExceeded
 }
 
 func (r *responseReader) requestCursor(method string, cursor *string) string {
@@ -373,6 +380,7 @@ func (c *responseConnection) Read(ctx context.Context) (jsonrpc.Message, error) 
 		}
 	case c.reader.method, c.reader.additionalMethod:
 		if len(resp.Result) > c.reader.remaining {
+			c.reader.budgetExceeded = true
 			return nil, errUpstream
 		}
 		c.reader.remaining -= len(resp.Result)
