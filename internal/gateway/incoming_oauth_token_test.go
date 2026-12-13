@@ -176,9 +176,9 @@ func TestIncomingOAuthTokenHTTP(t *testing.T) {
 		var response map[string]json.RawMessage
 		var token incomingTokenResponse
 		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/json" ||
-			json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response) != 4 ||
+			json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response) != 5 ||
 			json.Unmarshal(w.Body.Bytes(), &token) != nil || token.AccessToken == "" || token.RefreshToken == "" ||
-			token.TokenType != "Bearer" || token.ExpiresIn <= 0 || token.ExpiresIn > 15*60 {
+			token.TokenType != "Bearer" || token.Scope == "" || token.ExpiresIn <= 0 || token.ExpiresIn > 15*60 {
 			t.Fatalf("unexpected success response, got status %d", w.Code)
 		}
 		return token
@@ -187,6 +187,9 @@ func TestIncomingOAuthTokenHTTP(t *testing.T) {
 		return request(t, handler, http.MethodPost, incomingTokenPath, mediaType, values.Encode(), nil)
 	}
 	token := checkSuccess(request(t, handler, http.MethodPost, incomingTokenPath, mediaType+"; charset=UTF-8", form().Encode()+"&extension=fixture", nil))
+	if token.Scope != "mcp offline_access" {
+		t.Fatal("code exchange did not report the local refresh-capable scope")
+	}
 	if resolved, _, err := oauth.ResolveAccess(ctx, "", token.AccessToken); err != nil || resolved != owner {
 		t.Fatal("issued token did not authorize the owner")
 	}
@@ -227,9 +230,9 @@ func TestIncomingOAuthTokenHTTP(t *testing.T) {
 		r.SetBasicAuth("fixture", "fixture")
 	}), http.StatusUnauthorized, "invalid_client")
 
-	scope.Set("scope", "")
+	scope.Set("scope", "mcp")
 	rotated := checkSuccess(post(scope))
-	if rotated.AccessToken == token.AccessToken || rotated.RefreshToken == token.RefreshToken {
+	if rotated.AccessToken == token.AccessToken || rotated.RefreshToken == token.RefreshToken || rotated.Scope != "mcp" {
 		t.Fatal("refresh did not issue a new pair")
 	}
 	for _, value := range []string{token.AccessToken, rotated.AccessToken} {

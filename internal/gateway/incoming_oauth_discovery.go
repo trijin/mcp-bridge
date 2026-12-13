@@ -27,6 +27,7 @@ type incomingAuthorizationMetadata struct {
 	ResponseTypes         []string `json:"response_types_supported"`
 	ResponseModes         []string `json:"response_modes_supported"`
 	GrantTypes            []string `json:"grant_types_supported"`
+	Scopes                []string `json:"scopes_supported"`
 	TokenAuthMethods      []string `json:"token_endpoint_auth_methods_supported"`
 	ChallengeMethods      []string `json:"code_challenge_methods_supported"`
 	IssuerInResponse      bool     `json:"authorization_response_iss_parameter_supported"`
@@ -74,20 +75,22 @@ func (h *incomingHandler) serveOAuthDiscovery(w http.ResponseWriter, r *http.Req
 	}
 	var document any
 	if path == incomingAuthorizationMetadataPath {
-		grants := []string{"authorization_code", "refresh_token"}
-		var cimd bool
+		grants := []string{"authorization_code"}
+		scopes := []string{incomingMCPScope}
+		var cimd, refresh bool
 		if backend, ok := h.backend.(interface {
 			incomingOAuthModes(context.Context) (bool, bool, bool)
 		}); ok {
-			var static, refresh bool
+			var static bool
 			static, cimd, refresh = backend.incomingOAuthModes(r.Context())
 			if !static && !cimd {
 				http.NotFound(w, r)
 				return true
 			}
-			if !refresh {
-				grants = grants[:1]
-			}
+		}
+		if refresh {
+			grants = append(grants, "refresh_token")
+			scopes = append(scopes, incomingOfflineScope)
 		}
 		document = incomingAuthorizationMetadata{
 			Issuer:                h.origin,
@@ -96,6 +99,7 @@ func (h *incomingHandler) serveOAuthDiscovery(w http.ResponseWriter, r *http.Req
 			ResponseTypes:         []string{"code"},
 			ResponseModes:         []string{"query"},
 			GrantTypes:            grants,
+			Scopes:                scopes,
 			TokenAuthMethods:      []string{"none"},
 			ChallengeMethods:      []string{"S256"},
 			IssuerInResponse:      true,

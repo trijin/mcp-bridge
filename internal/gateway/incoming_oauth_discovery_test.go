@@ -65,6 +65,7 @@ func TestIncomingOAuthDiscoveryHTTP(t *testing.T) {
 	metadata(request(handler, http.MethodGet, issuerPath, "", http.StatusOK), map[string]any{
 		"issuer": origin, "authorization_endpoint": origin + "/oauth/authorize", "token_endpoint": origin + "/oauth/token",
 		"response_types_supported": []any{"code"}, "response_modes_supported": []any{"query"}, "grant_types_supported": []any{"authorization_code", "refresh_token"},
+		"scopes_supported":                      []any{"mcp", "offline_access"},
 		"token_endpoint_auth_methods_supported": []any{"none"}, "code_challenge_methods_supported": []any{"S256"},
 		"authorization_response_iss_parameter_supported": true,
 	})

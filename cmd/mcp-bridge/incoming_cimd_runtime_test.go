@@ -95,11 +95,12 @@ func testAppIncomingCIMDAccess(t *testing.T, driver string) {
 	var meta struct {
 		Issuer  string   `json:"issuer"`
 		Grants  []string `json:"grant_types_supported"`
+		Scopes  []string `json:"scopes_supported"`
 		Methods []string `json:"token_endpoint_auth_methods_supported"`
 		CIMD    bool     `json:"client_id_metadata_document_supported"`
 	}
 	if err := json.Unmarshal([]byte(browser.get(asMetadata)), &meta); err != nil ||
-		meta.Issuer != base || !meta.CIMD || !slices.Equal(meta.Grants, []string{"authorization_code"}) {
+		meta.Issuer != base || !meta.CIMD || !slices.Equal(meta.Grants, []string{"authorization_code"}) || !slices.Equal(meta.Scopes, []string{"mcp"}) {
 		t.Fatal("CIMD-only discovery did not advertise access-only support", err)
 	}
 	for _, path := range []string{"/mcp", linkPath} {
@@ -173,7 +174,7 @@ func testAppIncomingCIMDAccess(t *testing.T, driver string) {
 	defer res.Body.Close()
 	var tokens oauthAppTokens
 	if res.StatusCode != http.StatusOK || json.NewDecoder(res.Body).Decode(&tokens) != nil ||
-		tokens.AccessToken == "" || tokens.TokenType != "Bearer" || tokens.RefreshToken != "" || tokens.ExpiresIn < 1 || tokens.ExpiresIn > 120 {
+		tokens.AccessToken == "" || tokens.TokenType != "Bearer" || tokens.RefreshToken != "" || tokens.Scope != "mcp" || tokens.ExpiresIn < 1 || tokens.ExpiresIn > 120 {
 		t.Fatal("CIMD received wrong access-only credentials")
 	}
 	oauth := backend.IncomingOAuth

@@ -42,6 +42,9 @@ func TestAppIncomingOAuthAutomaticAfterManualPinExpiry(t *testing.T) {
 			}
 			owner, err := db.Register(ctx, "owner", oauthFixturePassword, "")
 			must(err)
+			must(db.SetSettings(ctx, owner.ID, core.Settings{Registration: "admin-create", PrivateMode: "deny"}))
+			_, err = db.AdminCreate(ctx, owner.ID, "peer", oauthFixturePassword)
+			must(err)
 			link, err := db.SaveGrant(ctx, owner.ID, core.Grant{Kind: "link", Protected: true, Name: "Protected fixture"})
 			must(err)
 			app := httptest.NewUnstartedServer(nil)
@@ -135,7 +138,22 @@ func TestAppIncomingOAuthAutomaticAfterManualPinExpiry(t *testing.T) {
 				t.Fatal("manual mode did not reject the expired pin locally")
 			}
 			must(db.SetIncomingAutoCIMD(ctx, true))
-			page := browser.get(authorize)
+			params.Set("scope", "files:read files:write notes:write notes:read vaults:read")
+			params.Set("ui_locales", "ru-RU")
+			authorize = "/oauth/authorize?" + params.Encode()
+			peer := oauthAppBrowser(t, app)
+			peer.csrf = smokeField(t, peer.get("/login"), "csrf")
+			peer.post("/login", url.Values{"login": {"peer"}, "password": {oauthFixturePassword}})
+			peer.request(http.MethodGet, authorize, nil, http.StatusForbidden)
+			browser = oauthAppBrowser(t, app)
+			login := browser.get(authorize)
+			page, _ := browser.request(http.MethodPost, "/login", url.Values{
+				"csrf": {smokeField(t, login, "csrf")}, "login": {"owner"}, "password": {oauthFixturePassword},
+				"oauth_continue": {smokeField(t, login, "oauth_continue")},
+			}, http.StatusOK)
+			if strings.Contains(page, "files:read") {
+				t.Fatal("requested scope appeared on the confirmation page")
+			}
 			continuation := smokeField(t, page, "oauth_continue")
 			browser.request(http.MethodPost, autoAppContinue, url.Values{"oauth_continue": {continuation}}, http.StatusForbidden)
 			if loads.Load() != 0 {
@@ -146,7 +164,7 @@ func TestAppIncomingOAuthAutomaticAfterManualPinExpiry(t *testing.T) {
 			}, http.StatusSeeOther)
 			automatic := approve(consent)
 			gotOwner, _, err := backend.IncomingOAuth.ResolveAccess(ctx, link.Secret, automatic.AccessToken)
-			if err != nil || gotOwner != owner.ID || loads.Load() != 1 {
+			if err != nil || gotOwner != owner.ID || loads.Load() != 1 || automatic.Scope != "mcp offline_access" {
 				t.Fatal("automatic flow did not yield owner-bound bearer after one metadata fetch", err)
 			}
 			if _, _, err := backend.IncomingOAuth.ResolveAccess(ctx, link.Secret, manual.AccessToken); !errors.Is(err, core.ErrDenied) {
@@ -159,6 +177,47 @@ func TestAppIncomingOAuthAutomaticAfterManualPinExpiry(t *testing.T) {
 			must(err)
 			if observed.Pin.Generation != approved.Generation || !observed.Pin.ExpiresAt.Equal(expired) {
 				t.Fatal("automatic flow changed the expired manual pin")
+			}
+
+			// Simulate passing both deadlines without a wall-clock sleep. Leave
+			// the refresh family, the profile generation and its holds intact.
+			_, err = catalog.ExecContext(ctx, "UPDATE bridge_tickets SET expires=$1 WHERE kind='oauth-auto-cimd-access'", expired.Unix())
+			must(err)
+			must(catalog.QueryRowContext(ctx, "SELECT state FROM bridge_auto_cimd WHERE issuer=$1 AND client_id=$2", base, id).Scan(&raw))
+			var state map[string]json.RawMessage
+			must(json.Unmarshal([]byte(raw), &state))
+			state["fresh_until"] = json.RawMessage("1")
+			value, err = json.Marshal(state)
+			must(err)
+			_, err = catalog.ExecContext(ctx, "UPDATE bridge_auto_cimd SET state=$1 WHERE issuer=$2 AND client_id=$3", string(value), base, id)
+			must(err)
+			if _, _, err := backend.IncomingOAuth.ResolveAccess(ctx, link.Secret, automatic.AccessToken); !errors.Is(err, core.ErrDenied) {
+				t.Fatal("expired access token still resolved", err)
+			}
+			refresh := url.Values{"grant_type": {"refresh_token"}, "client_id": {id}, "resource": {base + "/mcp"},
+				"refresh_token": {automatic.RefreshToken}, "scope": {automatic.Scope}}
+			expectAutoOAuthToken(t, app.Client(), base, refresh, http.StatusBadRequest, "invalid_grant")
+			refresh.Set("resource", resource)
+			refresh.Set("scope", "mcp files:write")
+			expectAutoOAuthToken(t, app.Client(), base, refresh, http.StatusBadRequest, "invalid_scope")
+			if loads.Load() != 1 {
+				t.Fatal("invalid refresh reached the document loader")
+			}
+			refresh.Set("scope", "offline_access mcp")
+			rotated := expectAutoOAuthToken(t, app.Client(), base, refresh, http.StatusOK, "")
+			resolved, _, err := backend.IncomingOAuth.ResolveAccess(ctx, link.Secret, rotated.AccessToken)
+			if err != nil || resolved != owner.ID || loads.Load() != 2 || rotated.Scope != automatic.Scope {
+				t.Fatal("refresh after both deadlines did not rotate under the original policy", err)
+			}
+			refresh.Set("resource", base+"/mcp")
+			expectAutoOAuthToken(t, app.Client(), base, refresh, http.StatusBadRequest, "invalid_grant")
+			if _, _, err := backend.IncomingOAuth.ResolveAccess(ctx, link.Secret, rotated.AccessToken); err != nil {
+				t.Fatal("replay for the wrong resource revoked the grant", err)
+			}
+			refresh.Set("resource", resource)
+			expectAutoOAuthToken(t, app.Client(), base, refresh, http.StatusBadRequest, "invalid_grant")
+			if _, _, err := backend.IncomingOAuth.ResolveAccess(ctx, link.Secret, rotated.AccessToken); !errors.Is(err, core.ErrDenied) {
+				t.Fatal("verified refresh replay did not revoke the grant", err)
 			}
 		})
 	}
@@ -353,7 +412,9 @@ func TestAppIncomingOAuthAutomaticCIMD(t *testing.T) {
 			linkPair := expectAutoOAuthToken(t, clientWithoutCookies, base, form, http.StatusOK, "")
 			checkOAuthAppTool(t, app, linkPath, linkPair.AccessToken, names[1].Name, names[0].Name, &calls)
 			linkRefresh := url.Values{"grant_type": {"refresh_token"}, "client_id": {autoAppLinkedClient}, "resource": {base + linkPath}, "refresh_token": {linkPair.RefreshToken}}
-			expectAutoOAuthToken(t, clientWithoutCookies, base, linkRefresh, http.StatusOK, "")
+			linkRefresh.Set("scope", linkPair.Scope)
+			linkRotated := expectAutoOAuthToken(t, clientWithoutCookies, base, linkRefresh, http.StatusOK, "")
+			checkOAuthAppTool(t, app, linkPath, linkRotated.AccessToken, names[1].Name, names[0].Name, &calls)
 			if loads.Load() != 7 {
 				t.Fatal("fresh protected client unnecessarily reloaded its metadata")
 			}

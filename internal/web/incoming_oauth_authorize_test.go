@@ -148,7 +148,10 @@ func TestIncomingAuthorizeFiltersHintsAndDiagnosesLocalErrors(t *testing.T) {
 		{name: "resource", key: "resource", value: marker, code: oauthResourceError},
 		{name: "pkce", key: "code_challenge", value: marker, code: oauthPKCEError},
 		{name: "state", key: "state", value: marker + "\n", code: oauthStateError},
-		{name: "scope", key: "scope", value: marker, code: oauthScopeError},
+		{name: "scope whitespace", key: "scope", value: marker + "  mcp", code: oauthScopeError},
+		{name: "scope quoted", key: "scope", value: marker + `"`, code: oauthScopeError},
+		{name: "scope backslash", key: "scope", value: marker + `\`, code: oauthScopeError},
+		{name: "scope non-ascii", key: "scope", value: marker + "я", code: oauthScopeError},
 		{name: "response type", key: "response_type", value: marker, code: oauthResponseError},
 		{name: "response mode", key: "response_mode", value: marker, code: oauthResponseError},
 	} {
@@ -286,7 +289,7 @@ func TestIncomingOAuthAuthorizeRequestValidation(t *testing.T) {
 		{"absent resource", "resource", "", "invalid_target"},
 		{"PKCE method", "code_challenge_method", "plain", "invalid_request"},
 		{"PKCE challenge", "code_challenge", "abc", "invalid_request"},
-		{"scope", "scope", "read", "invalid_scope"},
+		{"scope", "scope", "read\twrite", "invalid_scope"},
 		{"state", "state", "invalid\nstate", "invalid_request"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

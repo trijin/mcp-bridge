@@ -250,10 +250,26 @@ func authorizeRequestError(oauth *core.IncomingOAuth, params url.Values, request
 		}
 		return "invalid_request", oauthPKCEError
 	}
-	if params.Get("scope") != "" {
+	if !validAuthorizeScope(params.Get("scope")) {
 		return "invalid_scope", oauthScopeError
 	}
 	return "", ""
+}
+
+// RFC 6749 §3.3 uses space-delimited ASCII tokens. The request never
+// determines tool permissions, which come from the consent or link policy.
+func validAuthorizeScope(scope string) bool {
+	if scope == "" {
+		return true
+	}
+	for token := range strings.SplitSeq(scope, " ") {
+		if token == "" || strings.ContainsFunc(token, func(r rune) bool {
+			return r < '!' || r > '~' || r == '"' || r == '\\'
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *App) failIncomingOAuth(w http.ResponseWriter, r *http.Request, err error, code oauthDiagnostic) {

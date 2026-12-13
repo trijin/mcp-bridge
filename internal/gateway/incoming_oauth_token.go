@@ -15,13 +15,18 @@ import (
 	"mcp-bridge/internal/core"
 )
 
-const incomingTokenBodyLimit = 16 << 10
+const (
+	incomingTokenBodyLimit = 16 << 10
+	incomingMCPScope       = "mcp"
+	incomingOfflineScope   = "offline_access"
+)
 
 type incomingTokenResponse struct {
 	AccessToken  string `json:"access_token"`
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int64  `json:"expires_in"`
 	RefreshToken string `json:"refresh_token,omitempty"`
+	Scope        string `json:"scope"`
 }
 
 type incomingTokenError struct {
@@ -84,6 +89,7 @@ func (h *incomingHandler) serveOAuthToken(w http.ResponseWriter, r *http.Request
 	grantType, clientID, resource := form.Get("grant_type"), form.Get("client_id"), form.Get("resource")
 	var token core.IncomingOAuthTokens
 	var err error
+	scope := form.Get("scope")
 	switch grantType {
 	case "":
 		writeIncomingTokenJSON(w, http.StatusBadRequest, incomingTokenError{"invalid_request"})
@@ -103,7 +109,11 @@ func (h *incomingHandler) serveOAuthToken(w http.ResponseWriter, r *http.Request
 			writeIncomingTokenJSON(w, http.StatusBadRequest, incomingTokenError{"invalid_request"})
 			return true
 		}
-		if form.Get("scope") != "" {
+		// Every refresh family carries only local MCP access and the ability
+		// to rotate. Its live tool policy is independent of these scopes.
+		switch scope {
+		case "", incomingMCPScope, incomingMCPScope + " " + incomingOfflineScope, incomingOfflineScope + " " + incomingMCPScope:
+		default:
 			writeIncomingTokenJSON(w, http.StatusBadRequest, incomingTokenError{"invalid_scope"})
 			return true
 		}
@@ -124,11 +134,16 @@ func (h *incomingHandler) serveOAuthToken(w http.ResponseWriter, r *http.Request
 	case err != nil:
 		writeIncomingTokenJSON(w, http.StatusInternalServerError, incomingTokenError{"server_error"})
 	default:
+		grantedScope := incomingMCPScope
+		if token.RefreshToken != "" && (grantType != "refresh_token" || scope != incomingMCPScope) {
+			grantedScope += " " + incomingOfflineScope
+		}
 		writeIncomingTokenJSON(w, http.StatusOK, incomingTokenResponse{
 			AccessToken:  token.AccessToken,
 			TokenType:    "Bearer",
 			ExpiresIn:    int64(max(0, time.Until(token.ExpiresAt)/time.Second)),
 			RefreshToken: token.RefreshToken,
+			Scope:        grantedScope,
 		})
 	}
 	return true
