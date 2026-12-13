@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
 	"io"
 	"maps"
 	"net/http"
@@ -25,6 +28,141 @@ const (
 	autoAppLinkedClient = "https://publisher.fixture-mcp.net/protected"
 	autoAppContinue     = "/oauth/authorize/continue"
 )
+
+func TestAppIncomingOAuthAutomaticAfterManualPinExpiry(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		t.Run(driver, func(t *testing.T) {
+			ctx := t.Context()
+			db, dsn := openOAuthAppDB(t, driver)
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			owner, err := db.Register(ctx, "owner", oauthFixturePassword, "")
+			must(err)
+			link, err := db.SaveGrant(ctx, owner.ID, core.Grant{Kind: "link", Protected: true, Name: "Protected fixture"})
+			must(err)
+			app := httptest.NewUnstartedServer(nil)
+			base := "https://" + app.Listener.Addr().String()
+			const id = "https://chatgpt.com/oauth/client.json"
+			const callback = "https://chatgpt.com/connector_platform_oauth_redirect"
+			var loads atomic.Int32
+			client := gateway.NewIncomingCIMDHTTPClient()
+			client.Transport = incomingCIMDTransport(func(r *http.Request) (*http.Response, error) {
+				loads.Add(1)
+				if r.Method != http.MethodGet || r.URL.String() != id {
+					t.Error("unexpected CIMD fetch")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{
+					"Content-Type": {"application/json"}, "Cache-Control": {"max-age=300"},
+				}, Body: io.NopCloser(strings.NewReader(chatGPTShapeCIMDDocument(id, callback)))}, nil
+			})
+			backend, err := newCoreBackendWithIncomingCIMD(config{PublicBaseURL: base}, db, client)
+			must(err)
+			app.Config.Handler, err = newHTTPHandler(base, backend, backend.Refresh, ctx)
+			must(err)
+			app.StartTLS()
+			t.Cleanup(app.Close)
+
+			observed, err := db.ObserveIncomingCIMD(ctx, base, id)
+			must(err)
+			approved, err := db.ApproveIncomingCIMD(ctx, observed, core.IncomingCIMDPin{
+				Origin: base, ClientID: id, RedirectURIs: []string{callback}, ClientName: "Pinned fixture",
+				Refresh: true, ExpiresAt: time.Now().Add(time.Hour),
+			})
+			must(err)
+			browser := oauthAppBrowser(t, app)
+			browser.csrf = smokeField(t, browser.get("/login"), "csrf")
+			browser.post("/login", url.Values{"login": {"owner"}, "password": {oauthFixturePassword}})
+			resource := base + "/mcp/" + link.Secret
+			params := oauthAppAuthorizeParams(resource)
+			params.Set("client_id", id)
+			params.Set("redirect_uri", callback)
+			authorize := "/oauth/authorize?" + params.Encode()
+			approve := func(consent string) oauthAppTokens {
+				t.Helper()
+				if !strings.HasPrefix(consent, "/oauth/consent/") {
+					t.Fatal("consent page was not created")
+				}
+				csrf := smokeField(t, browser.get(consent), "csrf")
+				page, _ := browser.request(http.MethodPost, consent, url.Values{"csrf": {csrf}, "decision": {"approve"}}, http.StatusOK)
+				href := html.UnescapeString(smokeMatch(t, page, `href="(https://chatgpt[.]com/connector_platform_oauth_redirect\?[^"]+)"`))
+				got, err := url.Parse(href)
+				must(err)
+				proof := got.Query()
+				if proof.Get("state") != params.Get("state") || proof.Get("iss") != base || proof.Get("code") == "" {
+					t.Fatal("callback lost the original state, issuer or code")
+				}
+				return expectAutoOAuthToken(t, app.Client(), base, url.Values{
+					"grant_type": {"authorization_code"}, "client_id": {id}, "redirect_uri": {callback},
+					"resource": {resource}, "code": {proof.Get("code")}, "code_verifier": {oauthFixtureVerifier},
+				}, http.StatusOK, "")
+			}
+			_, consent := browser.request(http.MethodGet, authorize, nil, http.StatusSeeOther)
+			manual := approve(consent)
+			if _, _, err := backend.IncomingOAuth.ResolveAccess(ctx, link.Secret, manual.AccessToken); err != nil || loads.Load() != 0 {
+				t.Fatal("active pin did not issue manual access locally", err)
+			}
+
+			// Retain the saved pin and generation, but start the HTTP regression
+			// with its deadline already passed. This avoids wall-clock sleeps.
+			sqlDriver := driver
+			if driver == "postgres" {
+				sqlDriver = "pgx"
+			}
+			catalog, err := sql.Open(sqlDriver, dsn)
+			must(err)
+			defer catalog.Close()
+			var raw string
+			must(catalog.QueryRowContext(ctx, "SELECT value FROM bridge_config WHERE id='incoming-cimd'").Scan(&raw))
+			expired := time.Unix(1, 0).UTC()
+			var row struct {
+				Revision string                 `json:"revision"`
+				Pins     []core.IncomingCIMDPin `json:"pins"`
+			}
+			must(json.Unmarshal([]byte(raw), &row))
+			row.Pins[0].ExpiresAt = expired
+			value, err := json.Marshal(row)
+			must(err)
+			_, err = catalog.ExecContext(ctx, "UPDATE bridge_config SET value=$1 WHERE id='incoming-cimd'", string(value))
+			must(err)
+
+			must(db.SetIncomingAutoCIMD(ctx, false))
+			body, location := browser.request(http.MethodGet, authorize, nil, http.StatusBadRequest)
+			if location != "" || !strings.Contains(body, "Проверьте заполнение полей.") {
+				t.Fatal("manual mode did not reject the expired pin locally")
+			}
+			must(db.SetIncomingAutoCIMD(ctx, true))
+			page := browser.get(authorize)
+			continuation := smokeField(t, page, "oauth_continue")
+			browser.request(http.MethodPost, autoAppContinue, url.Values{"oauth_continue": {continuation}}, http.StatusForbidden)
+			if loads.Load() != 0 {
+				t.Fatal("authorize GET or rejected POST fetched metadata")
+			}
+			_, consent = browser.request(http.MethodPost, autoAppContinue, url.Values{
+				"csrf": {smokeField(t, page, "csrf")}, "oauth_continue": {continuation},
+			}, http.StatusSeeOther)
+			automatic := approve(consent)
+			gotOwner, _, err := backend.IncomingOAuth.ResolveAccess(ctx, link.Secret, automatic.AccessToken)
+			if err != nil || gotOwner != owner.ID || loads.Load() != 1 {
+				t.Fatal("automatic flow did not yield owner-bound bearer after one metadata fetch", err)
+			}
+			if _, _, err := backend.IncomingOAuth.ResolveAccess(ctx, link.Secret, manual.AccessToken); !errors.Is(err, core.ErrDenied) {
+				t.Fatal("automatic flow revived expired manual access", err)
+			}
+			expectAutoOAuthToken(t, app.Client(), base, url.Values{
+				"grant_type": {"refresh_token"}, "client_id": {id}, "resource": {resource}, "refresh_token": {manual.RefreshToken},
+			}, http.StatusBadRequest, "invalid_grant")
+			observed, err = db.ObserveIncomingCIMD(ctx, base, id)
+			must(err)
+			if observed.Pin.Generation != approved.Generation || !observed.Pin.ExpiresAt.Equal(expired) {
+				t.Fatal("automatic flow changed the expired manual pin")
+			}
+		})
+	}
+}
 
 func TestAppIncomingOAuthAutomaticCIMD(t *testing.T) {
 	for _, driver := range []string{"sqlite", "postgres"} {

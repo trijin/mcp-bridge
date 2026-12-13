@@ -127,10 +127,10 @@ func (o *IncomingOAuth) bindAutoOAuth(ctx context.Context, tx *sql.Tx, step *aut
 	if err != nil {
 		return err
 	}
-	if !control.Enabled || id.isPinned(manual) || step.modeRevision != "" && control.Revision != step.modeRevision {
+	now := time.Now()
+	if !control.Enabled || id.isActivelyPinned(manual, now) || step.modeRevision != "" && control.Revision != step.modeRevision {
 		return ErrDenied
 	}
-	now := time.Now()
 	if expires <= now.Unix() {
 		return ErrDenied
 	}

@@ -243,9 +243,9 @@ func (s *Core) setIncomingAutoCIMD(ctx context.Context, enabled, initialOnly boo
 	})
 }
 
-func (i autoCIMDIdentity) isPinned(catalog incomingCIMDCatalogState) bool {
+func (i autoCIMDIdentity) isActivelyPinned(catalog incomingCIMDCatalogState, now time.Time) bool {
 	return slices.ContainsFunc(catalog.Pins, func(pin IncomingCIMDPin) bool {
-		return pin.Origin == i.issuer && pin.ClientID == i.clientID
+		return pin.Origin == i.issuer && pin.ClientID == i.clientID && pin.ActiveAt(now)
 	})
 }
 
@@ -505,10 +505,10 @@ func (o *IncomingOAuth) beginIncomingAutoCIMD(ctx context.Context, owner, client
 		if err != nil {
 			return err
 		}
-		if !control.Enabled || id.isPinned(manual) {
+		now := clock()
+		if !control.Enabled || id.isActivelyPinned(manual, now) {
 			return ErrIncomingOAuthClient
 		}
-		now := clock()
 		observation, lease, err = o.admitAutoCIMD(ctx, tx, control, id, now)
 		if err == nil && lease == nil {
 			return retainAutoCIMD(ctx, tx, observation, now, now.Add(autoCIMDAdmissionTTL))
@@ -601,10 +601,10 @@ func (o *IncomingOAuth) completeIncomingAutoCIMD(ctx context.Context, lease *Inc
 		if err != nil {
 			return err
 		}
-		if !control.Enabled || control.Revision != lease.modeRevision || id.isPinned(manual) {
+		now := clock()
+		if !control.Enabled || control.Revision != lease.modeRevision || id.isActivelyPinned(manual, now) {
 			return ErrConflict
 		}
-		now := clock()
 		state, err := readAutoCIMD(ctx, tx, id)
 		if err != nil {
 			return err

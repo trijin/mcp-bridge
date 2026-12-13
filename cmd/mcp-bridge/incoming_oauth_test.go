@@ -305,6 +305,12 @@ func TestAppIncomingOAuth(t *testing.T) {
 
 func oauthAppDB(t *testing.T, driver string) *core.Core {
 	t.Helper()
+	db, _ := openOAuthAppDB(t, driver)
+	return db
+}
+
+func openOAuthAppDB(t *testing.T, driver string) (*core.Core, string) {
+	t.Helper()
 	dsn := filepath.Join(t.TempDir(), "bridge.sqlite")
 	if driver == "postgres" {
 		raw := os.Getenv("TEST_POSTGRES_DSN")
@@ -339,7 +345,7 @@ func oauthAppDB(t *testing.T, driver string) *core.Core {
 		t.Fatal("could not initialize application database")
 	}
 	t.Cleanup(func() { db.Close() })
-	return db
+	return db, dsn
 }
 
 func oauthAppBrowser(t *testing.T, app *httptest.Server) *smokeBrowser {

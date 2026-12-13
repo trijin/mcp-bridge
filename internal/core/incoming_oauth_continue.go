@@ -20,8 +20,8 @@ type incomingAutoContinuation struct {
 }
 
 // AutoConsentRevision is a local classification for browser authorization.
-// An empty client ID checks availability alone. A registered ID is reserved
-// even if its manual pin has expired or it cannot authorize this callback.
+// An empty client ID checks availability alone. An active manual pin reserves
+// its exact ID even if the request uses a callback it does not authorize.
 func (o *IncomingOAuth) AutoConsentRevision(ctx context.Context, clientID string) (string, error) {
 	if o.autoLoader == nil || o.HasStaticClient(clientID) {
 		return "", ErrIncomingOAuthClient
@@ -45,7 +45,7 @@ func (o *IncomingOAuth) AutoConsentRevision(ctx context.Context, clientID string
 		return "", err
 	}
 	id := autoCIMDIdentity{issuer: o.origin, clientID: clientID}
-	if !state.Enabled || state.Revision == "" || id.isPinned(manual) {
+	if !state.Enabled || state.Revision == "" || id.isActivelyPinned(manual, time.Now()) {
 		return "", ErrIncomingOAuthClient
 	}
 	return state.Revision, nil
@@ -100,7 +100,7 @@ func (o *IncomingOAuth) checkContinuationMode(ctx context.Context, tx *sql.Tx, c
 		return err
 	}
 	id := autoCIMDIdentity{issuer: o.origin, clientID: clientID}
-	if o.autoLoader == nil || !control.Enabled || control.Revision != revision || o.HasStaticClient(clientID) || id.isPinned(manual) {
+	if o.autoLoader == nil || !control.Enabled || control.Revision != revision || o.HasStaticClient(clientID) || id.isActivelyPinned(manual, time.Now()) {
 		return ErrIncomingOAuthClient
 	}
 	return nil

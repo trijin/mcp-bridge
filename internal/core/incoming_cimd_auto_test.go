@@ -180,16 +180,24 @@ func TestIncomingAutoCIMDFencing(t *testing.T) {
 		checkAccountErr(t, err, ErrConflict)
 		pin, err := s.ObserveIncomingCIMD(f.ctx, autoTestOrigin, autoTestID)
 		checkAccountErr(t, err, nil)
-		_, err = s.ApproveIncomingCIMD(f.ctx, pin, IncomingCIMDPin{
+		approved, err := s.ApproveIncomingCIMD(f.ctx, pin, IncomingCIMDPin{
 			Origin: autoTestOrigin, ClientID: autoTestID, ClientName: "Manual",
 			RedirectURIs: []string{autoTestCallback}, ExpiresAt: time.Now().Add(time.Hour),
 		})
 		checkAccountErr(t, err, nil)
 		_, err = f.complete(f.second, current, f.accepted(autoTestID))
 		checkAccountErr(t, err, ErrConflict)
-		f.now = f.now.Add(2 * time.Hour)
 		_, _, err = f.begin(restarted, "a", autoTestID, autoTestCallback)
 		checkAccountErr(t, err, ErrIncomingOAuthClient)
+		f.now = approved.ExpiresAt
+		expired := f.lease(f.second, "a", autoTestID, autoTestCallback)
+		pin, err = s.ObserveIncomingCIMD(f.ctx, autoTestOrigin, autoTestID)
+		checkAccountErr(t, err, nil)
+		approved.ExpiresAt = f.now.Add(time.Hour)
+		_, err = s.ApproveIncomingCIMD(f.ctx, pin, approved)
+		checkAccountErr(t, err, nil)
+		_, err = f.complete(f.second, expired, f.accepted(autoTestID))
+		checkAccountErr(t, err, ErrConflict)
 		pin, err = s.ObserveIncomingCIMD(f.ctx, autoTestOrigin, autoTestID)
 		checkAccountErr(t, err, nil)
 		checkAccountErr(t, s.RevokeIncomingCIMD(f.ctx, pin), nil)
