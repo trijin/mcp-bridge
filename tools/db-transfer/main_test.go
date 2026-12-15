@@ -171,6 +171,31 @@ func TestSQLiteToPostgreSQL(t *testing.T) {
 	pair, err := auto.RedeemCodeWithRefresh(ctx, core.IncomingOAuthExchange{ClientID: autoID, RedirectURI: autoRequest.RedirectURI,
 		Resource: autoRequest.Resource, Code: decision.Code, Verifier: verifier})
 	must(err)
+	incomingDCR, err := source.NewIncomingOAuth(pin.Origin, nil)
+	must(err)
+	must(incomingDCR.SetIncomingDCREnabled(ctx, true))
+	const redirect = "https://Client.example.test/cb%2Fpath?b=1&a=%2f"
+	dcrClient, err := incomingDCR.RegisterIncomingDCRClient(ctx, []byte(`{"redirect_uris":["`+redirect+`","http://127.0.0.1:4567/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"]}`))
+	must(err)
+	unusedDCR, err := incomingDCR.RegisterIncomingDCRClient(ctx, []byte(`{"redirect_uris":["`+redirect+`"],"token_endpoint_auth_method":"none"}`))
+	must(err)
+	dcrAuth := autoRequest
+	dcrAuth.ClientID, dcrAuth.RedirectURI = dcrClient.ID, redirect
+	dcrAuth.DCR = &core.IncomingDCRBinding{Issuer: pin.Origin, ClientID: dcrClient.ID}
+	consent, err = incomingDCR.BeginConsent(ctx, session, dcrAuth)
+	must(err)
+	decision, err = incomingDCR.DecideConsent(ctx, session, consent, true, &core.Policy{All: true})
+	must(err)
+	dcrPair, err := incomingDCR.RedeemCodeWithRefresh(ctx, core.IncomingOAuthExchange{ClientID: dcrClient.ID,
+		RedirectURI: redirect, Resource: dcrAuth.Resource, Code: decision.Code, Verifier: verifier})
+	must(err)
+	disabledOrigin := "https://disabled.example.test"
+	disabledDCR, err := source.NewIncomingOAuth(disabledOrigin, nil)
+	must(err)
+	must(disabledDCR.SetIncomingDCREnabled(ctx, true))
+	disabledClient, err := disabledDCR.RegisterIncomingDCRClient(ctx, []byte(`{"redirect_uris":["`+redirect+`"],"token_endpoint_auth_method":"none"}`))
+	must(err)
+	must(disabledDCR.SetIncomingDCREnabled(ctx, false))
 	must(source.Close())
 
 	from, err := sql.Open("sqlite", sourceURL.String())
@@ -199,7 +224,36 @@ func TestSQLiteToPostgreSQL(t *testing.T) {
 			t.Fatalf("failed copy left target table %s", table.name)
 		}
 	}
+	var controlPresent bool
+	must(to.QueryRow("SELECT to_regclass('bridge_incoming_dcr_control') IS NOT NULL").Scan(&controlPresent))
+	if controlPresent {
+		t.Fatal("failed copy left target DCR control table")
+	}
 	_, err = from.Exec("DELETE FROM bridge_tickets WHERE digest='test-orphan'")
+	must(err)
+	// SQLite's external writer has no foreign-key pragma. A broken DCR row
+	// fails after earlier tables have already been inserted in PostgreSQL.
+	_, err = from.Exec(`INSERT INTO bridge_incoming_dcr_clients(client_id,issuer,client_name,redirects,refresh,issued_at)
+		VALUES ('test-orphan','https://missing.example.test','orphan','[]',0,1)`)
+	must(err)
+	if _, err := transfer(ctx, path, dsn); err == nil || err.Error() != "bridge_incoming_dcr_clients: could not insert PostgreSQL row" {
+		t.Fatalf("expected a DCR foreign key error, got %v", err)
+	}
+	for _, name := range []string{"bridge_accounts", "bridge_incoming_dcr_control", "bridge_incoming_dcr_issuers"} {
+		var present bool
+		must(to.QueryRow("SELECT to_regclass($1) IS NOT NULL", name).Scan(&present))
+		if present {
+			t.Fatalf("DCR failure left target table %s", name)
+		}
+	}
+	_, err = from.Exec("DELETE FROM bridge_incoming_dcr_clients WHERE client_id='test-orphan'")
+	must(err)
+	_, err = from.Exec("ALTER TABLE bridge_incoming_dcr_control RENAME TO hidden_dcr_control")
+	must(err)
+	if _, err := transfer(ctx, path, dsn); err == nil || err.Error() != "SQLite source has an incomplete incoming DCR schema" {
+		t.Fatalf("expected partial DCR source schema to be refused, got %v", err)
+	}
+	_, err = from.Exec("ALTER TABLE hidden_dcr_control RENAME TO bridge_incoming_dcr_control")
 	must(err)
 	_, err = from.Exec("UPDATE bridge_config SET value='1' WHERE id='schema'")
 	must(err)
@@ -234,8 +288,11 @@ func TestSQLiteToPostgreSQL(t *testing.T) {
 	// Check every field, including ciphertexts, NULLs and schedule, without printing values.
 	for i, table := range tables {
 		columns := table.columns
-		if table.name == "bridge_accounts" {
+		switch table.name {
+		case "bridge_accounts":
 			columns = "id,login,password,CASE WHEN admin THEN 1 ELSE 0 END,CASE WHEN blocked THEN 1 ELSE 0 END"
+		case "bridge_incoming_dcr_clients":
+			columns = "client_id,issuer,client_name,redirects,CASE WHEN refresh THEN 1 ELSE 0 END,issued_at,used_at"
 		}
 		query := "SELECT " + columns + " FROM " + table.name
 		before := tableRows(t, from, query)
@@ -243,6 +300,12 @@ func TestSQLiteToPostgreSQL(t *testing.T) {
 		if counts[i] != int64(len(before)) || !slices.Equal(before, after) {
 			t.Fatalf("data changed in %s", table.name)
 		}
+	}
+	var used, unused bool
+	must(to.QueryRow("SELECT used_at IS NOT NULL FROM bridge_incoming_dcr_clients WHERE client_id=$1", dcrClient.ID).Scan(&used))
+	must(to.QueryRow("SELECT used_at IS NULL FROM bridge_incoming_dcr_clients WHERE client_id=$1", unusedDCR.ID).Scan(&unused))
+	if !used || !unused {
+		t.Fatal("DCR first-use state changed")
 	}
 	var started, ready int64
 	must(to.QueryRow("SELECT outage_started,ready_at FROM bridge_records WHERE kind='outbox' AND outage_started IS NOT NULL").Scan(&started, &ready))
@@ -252,6 +315,43 @@ func TestSQLiteToPostgreSQL(t *testing.T) {
 	target, err := core.Open(ctx, core.Config{Driver: "postgres", DSN: dsn, Key: key})
 	must(err)
 	defer target.Close()
+	movedDCR, err := target.NewIncomingOAuth(pin.Origin, nil)
+	must(err)
+	q := dcrAuth
+	q.ClientID, q.DCR = unusedDCR.ID, nil
+	if id, err := movedDCR.BindAuthorization(ctx, q); err != nil || id != unusedDCR.ID {
+		t.Fatal("unused DCR registration or its exact redirect changed", err)
+	}
+	q.RedirectURI = "https://client.example.test/cb%2Fpath?b=1&a=%2f"
+	if _, err := movedDCR.BindAuthorization(ctx, q); !errors.Is(err, core.ErrIncomingOAuthClient) {
+		t.Fatal("transferred DCR redirect comparison was not exact", err)
+	}
+	disabledDCR, err = target.NewIncomingOAuth(disabledOrigin, nil)
+	must(err)
+	enabled, err := disabledDCR.IncomingDCREnabled(ctx)
+	must(err)
+	q.ClientID, q.RedirectURI, q.Resource = disabledClient.ID, redirect, disabledOrigin+"/mcp"
+	if _, err := disabledDCR.BindAuthorization(ctx, q); enabled || !errors.Is(err, core.ErrIncomingOAuthClient) {
+		t.Fatal("disabled issuer or its deleted registration became available", err)
+	}
+	ownerDCR, grantDCR, err := movedDCR.ResolveAccess(ctx, "", dcrPair.AccessToken)
+	must(err)
+	if ownerDCR != account.ID || grantDCR.DCR == nil || *grantDCR.DCR != *dcrAuth.DCR || !grantDCR.Policy.All {
+		t.Fatal("transferred DCR bearer lost its owner, client, issuer or policy")
+	}
+	dcrRefresh := core.IncomingOAuthRefresh{ClientID: dcrClient.ID, Resource: dcrAuth.Resource, RefreshToken: dcrPair.RefreshToken}
+	wrong := dcrRefresh
+	wrong.Resource = disabledOrigin + "/mcp"
+	if _, err := movedDCR.Refresh(ctx, wrong); err == nil {
+		t.Fatal("transferred refresh token accepted a different resource")
+	}
+	rotatedDCR, err := movedDCR.Refresh(ctx, dcrRefresh)
+	must(err)
+	ownerDCR, rotatedGrantDCR, err := movedDCR.ResolveAccess(ctx, "", rotatedDCR.AccessToken)
+	must(err)
+	if ownerDCR != account.ID || rotatedGrantDCR.ID != grantDCR.ID || rotatedDCR.RefreshToken == "" || rotatedDCR.RefreshToken == dcrPair.RefreshToken {
+		t.Fatal("transferred DCR refresh token did not rotate under its original grant")
+	}
 	movedPin, err := target.ObserveIncomingCIMD(ctx, pin.Origin, pin.ClientID)
 	must(err)
 	if !reflect.DeepEqual(movedPin.Pin, pin) || !movedPin.Pin.ActiveAt(time.Now()) {
@@ -387,7 +487,8 @@ func TestSQLiteToPostgreSQLOlderVersion2(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.ExecContext(ctx, "DROP TABLE bridge_auto_cimd_artifact_holds; DELETE FROM bridge_config WHERE id='schema-auto-cimd-artifact-holds'"); err != nil {
+	if _, err := db.ExecContext(ctx, `DROP TABLE bridge_auto_cimd_artifact_holds; DELETE FROM bridge_config WHERE id='schema-auto-cimd-artifact-holds';
+		DROP TABLE bridge_incoming_dcr_clients; DROP TABLE bridge_incoming_dcr_issuers; DROP TABLE bridge_incoming_dcr_control`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO bridge_config(id,value)
@@ -428,10 +529,32 @@ func TestSQLiteToPostgreSQLOlderVersion2(t *testing.T) {
 	if _, err := db.ExecContext(ctx, "DROP TABLE bridge_auto_cimd"); err != nil {
 		t.Fatal(err)
 	}
+	// A target prepared by Core has a control sentinel. A configured issuer
+	// alone counts as data, while the control sentinel alone does not.
+	target, err := core.Open(ctx, core.Config{Driver: "postgres", DSN: dsn, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauth, err := target.NewIncomingOAuth("https://bridge.example.test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := oauth.SetIncomingDCREnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transfer(ctx, path, dsn); !errors.Is(err, errNonempty) {
+		t.Fatalf("expected target containing only a DCR issuer to be refused, got %v", err)
+	}
+	if err := oauth.SetIncomingDCREnabled(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := transfer(ctx, path, dsn); err != nil {
 		t.Fatal(err)
 	}
-	target, err := core.Open(ctx, core.Config{Driver: "postgres", DSN: dsn, Key: key})
+	target, err = core.Open(ctx, core.Config{Driver: "postgres", DSN: dsn, Key: key})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,6 +588,7 @@ func transferTarget(t *testing.T) string {
 	must(err)
 	params := targetURL.Query()
 	params.Set("search_path", schema)
+	params.Set("timezone", "America/New_York")
 	targetURL.RawQuery = params.Encode()
 	return targetURL.String()
 }

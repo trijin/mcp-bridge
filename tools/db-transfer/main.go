@@ -35,18 +35,26 @@ var targetSchema = []string{
 	"CREATE INDEX IF NOT EXISTS bridge_auto_cimd_artifact_holds_profile ON bridge_auto_cimd_artifact_holds(profile,expires)",
 }
 
+var targetDCRSchema = []string{
+	"CREATE TABLE IF NOT EXISTS bridge_incoming_dcr_issuers (issuer TEXT PRIMARY KEY)",
+	"CREATE TABLE IF NOT EXISTS bridge_incoming_dcr_clients (client_id TEXT PRIMARY KEY, issuer TEXT NOT NULL REFERENCES bridge_incoming_dcr_issuers(issuer) ON DELETE CASCADE, client_name TEXT NOT NULL, redirects TEXT NOT NULL, refresh BOOLEAN NOT NULL, issued_at BIGINT NOT NULL, used_at BIGINT)",
+	"CREATE INDEX IF NOT EXISTS bridge_incoming_dcr_issuer ON bridge_incoming_dcr_clients(issuer)",
+	"CREATE INDEX IF NOT EXISTS bridge_incoming_dcr_unused ON bridge_incoming_dcr_clients(issued_at) WHERE used_at IS NULL",
+}
+
 var tables = []struct {
 	name, columns string
-	optional      bool
 }{
-	{"bridge_config", "id,value", false},
-	{"bridge_accounts", "id,login,password,admin,blocked", false},
-	{"bridge_records", "owner,kind,id,lookup,value,ready_at,outage_started", false},
-	{"bridge_tickets", "digest,kind,owner,expires", false},
-	{"bridge_down_attempts", "owner,episode,delivery", false},
-	{"bridge_auto_cimd", "id,issuer,client_id,state,generation,touched,lease_until", true},
-	{"bridge_auto_cimd_holds", "owner,profile,expires", true},
-	{"bridge_auto_cimd_artifact_holds", "owner,kind,id,profile,expires", true},
+	{"bridge_config", "id,value"},
+	{"bridge_accounts", "id,login,password,admin,blocked"},
+	{"bridge_records", "owner,kind,id,lookup,value,ready_at,outage_started"},
+	{"bridge_tickets", "digest,kind,owner,expires"},
+	{"bridge_down_attempts", "owner,episode,delivery"},
+	{"bridge_auto_cimd", "id,issuer,client_id,state,generation,touched,lease_until"},
+	{"bridge_auto_cimd_holds", "owner,profile,expires"},
+	{"bridge_auto_cimd_artifact_holds", "owner,kind,id,profile,expires"},
+	{"bridge_incoming_dcr_issuers", "issuer"},
+	{"bridge_incoming_dcr_clients", "client_id,issuer,client_name,redirects,refresh,issued_at,used_at"},
 }
 
 var errNonempty = errors.New("PostgreSQL already contains MCP Bridge data")
@@ -103,6 +111,19 @@ func transfer(ctx context.Context, path, dsn string) ([]int64, error) {
 	if err != nil || autoCIMDTables == 1 || artifactSchema != artifactHolds || artifactHolds && autoCIMDTables != 2 {
 		return nil, errors.New("SQLite source has an incomplete automatic CIMD schema")
 	}
+	var dcrTables int
+	err = from.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table'
+		AND name IN ('bridge_incoming_dcr_control','bridge_incoming_dcr_issuers','bridge_incoming_dcr_clients')`).Scan(&dcrTables)
+	if err != nil || dcrTables != 0 && dcrTables != 3 {
+		return nil, errors.New("SQLite source has an incomplete incoming DCR schema")
+	}
+	if dcrTables == 3 {
+		var valid bool
+		err := from.QueryRowContext(ctx, "SELECT count(*)=1 AND min(id)=1 FROM bridge_incoming_dcr_control").Scan(&valid)
+		if err != nil || !valid {
+			return nil, errors.New("SQLite source has an invalid incoming DCR control row")
+		}
+	}
 	target, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, errors.New("could not open PostgreSQL target")
@@ -122,12 +143,21 @@ func transfer(ctx context.Context, path, dsn string) ([]int64, error) {
 			return nil, errors.New("could not prepare PostgreSQL target schema")
 		}
 	}
-	names := make([]string, len(tables))
-	for i, table := range tables {
-		names[i] = table.name
+	var baseTables, dcrRegistry []string
+	for _, table := range tables {
+		if strings.HasPrefix(table.name, "bridge_incoming_dcr_") {
+			dcrRegistry = append(dcrRegistry, table.name)
+		} else {
+			baseTables = append(baseTables, table.name)
+		}
 	}
-	if _, err := to.ExecContext(ctx, "LOCK TABLE "+strings.Join(names, ", ")+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+	if _, err := to.ExecContext(ctx, "LOCK TABLE "+strings.Join(baseTables, ", ")+" IN ACCESS EXCLUSIVE MODE"); err != nil {
 		return nil, errors.New("could not lock PostgreSQL target tables")
+	}
+	// Match Core's lock order. OAuth takes its account and record locks before
+	// DCR control, while cleanup takes DCR control before touching the registry.
+	if err := prepareTargetDCR(ctx, to, dcrRegistry); err != nil {
+		return nil, err
 	}
 	for _, table := range tables {
 		query := "SELECT EXISTS(SELECT 1 FROM " + table.name
@@ -150,8 +180,19 @@ func transfer(ctx context.Context, path, dsn string) ([]int64, error) {
 	}
 	counts := make([]int64, len(tables))
 	for i, table := range tables {
-		if table.optional && autoCIMDTables == 0 || table.name == "bridge_auto_cimd_artifact_holds" && !artifactHolds {
-			continue
+		switch table.name {
+		case "bridge_auto_cimd", "bridge_auto_cimd_holds":
+			if autoCIMDTables == 0 {
+				continue
+			}
+		case "bridge_auto_cimd_artifact_holds":
+			if !artifactHolds {
+				continue
+			}
+		case "bridge_incoming_dcr_issuers", "bridge_incoming_dcr_clients":
+			if dcrTables == 0 {
+				continue
+			}
 		}
 		n, err := copyTable(ctx, from, to, table.name, table.columns)
 		if err != nil {
@@ -163,6 +204,27 @@ func transfer(ctx context.Context, path, dsn string) ([]int64, error) {
 		return nil, errors.New("could not confirm PostgreSQL commit; check target before retrying")
 	}
 	return counts, nil
+}
+
+func prepareTargetDCR(ctx context.Context, tx *sql.Tx, registry []string) error {
+	for _, query := range []string{
+		"CREATE TABLE IF NOT EXISTS bridge_incoming_dcr_control (id INTEGER PRIMARY KEY CHECK(id=1))",
+		"INSERT INTO bridge_incoming_dcr_control(id) VALUES (1) ON CONFLICT(id) DO NOTHING",
+		"UPDATE bridge_incoming_dcr_control SET id=id WHERE id=1",
+	} {
+		if _, err := tx.ExecContext(ctx, query); err != nil {
+			return errors.New("could not prepare PostgreSQL incoming DCR control")
+		}
+	}
+	for _, query := range targetDCRSchema {
+		if _, err := tx.ExecContext(ctx, query); err != nil {
+			return errors.New("could not prepare PostgreSQL incoming DCR schema")
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "LOCK TABLE "+strings.Join(registry, ", ")+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+		return errors.New("could not lock PostgreSQL incoming DCR registry")
+	}
+	return nil
 }
 
 func copyTable(ctx context.Context, from, to *sql.Tx, table, columns string) (int64, error) {
@@ -179,9 +241,15 @@ func copyTable(ctx context.Context, from, to *sql.Tx, table, columns string) (in
 		parameters[i] = fmt.Sprintf("$%d", i+1)
 		destinations[i] = &values[i]
 	}
-	var admin, blocked bool
-	if table == "bridge_accounts" {
-		destinations[3], destinations[4] = &admin, &blocked
+	var booleanColumns []int
+	switch table {
+	case "bridge_accounts":
+		booleanColumns = []int{3, 4}
+	case "bridge_incoming_dcr_clients":
+		booleanColumns = []int{4}
+	}
+	for _, i := range booleanColumns {
+		destinations[i] = new(bool)
 	}
 	statement, err := to.PrepareContext(ctx, "INSERT INTO "+table+"("+columns+") VALUES ("+strings.Join(parameters, ",")+")")
 	if err != nil {
@@ -193,8 +261,8 @@ func copyTable(ctx context.Context, from, to *sql.Tx, table, columns string) (in
 		if err := rows.Scan(destinations...); err != nil {
 			return 0, errors.New("could not read SQLite row")
 		}
-		if table == "bridge_accounts" {
-			values[3], values[4] = admin, blocked
+		for _, i := range booleanColumns {
+			values[i] = *destinations[i].(*bool)
 		}
 		if _, err := statement.ExecContext(ctx, values...); err != nil {
 			return 0, errors.New("could not insert PostgreSQL row")
