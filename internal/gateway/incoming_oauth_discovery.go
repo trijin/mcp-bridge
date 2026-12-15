@@ -12,6 +12,7 @@ const (
 	incomingAuthorizationMetadataPath     = "/.well-known/oauth-authorization-server"
 	incomingAuthorizationPath             = "/oauth/authorize"
 	incomingTokenPath                     = "/oauth/token"
+	incomingRegistrationPath              = "/oauth/register"
 )
 
 type incomingResourceMetadata struct {
@@ -24,6 +25,7 @@ type incomingAuthorizationMetadata struct {
 	Issuer                string   `json:"issuer"`
 	AuthorizationEndpoint string   `json:"authorization_endpoint"`
 	TokenEndpoint         string   `json:"token_endpoint"`
+	RegistrationEndpoint  string   `json:"registration_endpoint,omitempty"`
 	ResponseTypes         []string `json:"response_types_supported"`
 	ResponseModes         []string `json:"response_modes_supported"`
 	GrantTypes            []string `json:"grant_types_supported"`
@@ -45,6 +47,25 @@ func (b CoreBackend) incomingOAuthModes(ctx context.Context) (bool, bool, bool) 
 	return b.IncomingOAuth.IncomingOAuthModes(ctx)
 }
 
+func (b CoreBackend) incomingDCRResource(ctx context.Context, path, origin string) (string, bool) {
+	if !b.IncomingOAuth.AvailableOn(b.DB, origin) {
+		return "", false
+	}
+	return b.DB.IncomingDCRResource(ctx, b.IncomingOAuth, path)
+}
+
+func (h *incomingHandler) dcrResource(r *http.Request, path string) (string, bool) {
+	backend, ok := h.backend.(interface {
+		incomingDCRResource(context.Context, string, string) (string, bool)
+	})
+	if !ok || !h.incomingDCRAuthority(r) {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), incomingDCRDBTimeout)
+	defer cancel()
+	return backend.incomingDCRResource(ctx, path, h.origin)
+}
+
 func (h *incomingHandler) oauthResource(ctx context.Context, path string) (string, bool) {
 	if b, ok := h.backend.(interface {
 		incomingOAuthResource(context.Context, string, string) (string, bool)
@@ -60,7 +81,8 @@ func (h *incomingHandler) serveOAuthDiscovery(w http.ResponseWriter, r *http.Req
 		return false
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if _, ok := h.oauthResource(r.Context(), "/mcp"); !ok {
+	_, dcr := h.dcrResource(r, "/mcp")
+	if _, legacy := h.oauthResource(r.Context(), "/mcp"); !legacy && !dcr {
 		http.NotFound(w, r)
 		return true
 	}
@@ -78,17 +100,21 @@ func (h *incomingHandler) serveOAuthDiscovery(w http.ResponseWriter, r *http.Req
 		grants := []string{"authorization_code"}
 		scopes := []string{incomingMCPScope}
 		var cimd, refresh bool
+		var registration string
 		if backend, ok := h.backend.(interface {
 			incomingOAuthModes(context.Context) (bool, bool, bool)
 		}); ok {
 			var static bool
 			static, cimd, refresh = backend.incomingOAuthModes(r.Context())
-			if !static && !cimd {
+			if !static && !cimd && !dcr {
 				http.NotFound(w, r)
 				return true
 			}
 		}
-		if refresh {
+		if dcr {
+			registration = h.origin + incomingRegistrationPath
+		}
+		if refresh || dcr {
 			grants = append(grants, "refresh_token")
 			scopes = append(scopes, incomingOfflineScope)
 		}
@@ -96,6 +122,7 @@ func (h *incomingHandler) serveOAuthDiscovery(w http.ResponseWriter, r *http.Req
 			Issuer:                h.origin,
 			AuthorizationEndpoint: h.origin + incomingAuthorizationPath,
 			TokenEndpoint:         h.origin + incomingTokenPath,
+			RegistrationEndpoint:  registration,
 			ResponseTypes:         []string{"code"},
 			ResponseModes:         []string{"query"},
 			GrantTypes:            grants,
@@ -105,11 +132,18 @@ func (h *incomingHandler) serveOAuthDiscovery(w http.ResponseWriter, r *http.Req
 			IssuerInResponse:      true,
 			CIMD:                  cimd,
 		}
-	} else if resource, ok := h.oauthResource(r.Context(), strings.TrimPrefix(path, incomingProtectedResourceMetadataPath)); ok {
-		document = incomingResourceMetadata{
-			Resource:             resource,
-			AuthorizationServers: []string{h.origin},
-			BearerMethods:        []string{"header"},
+	} else {
+		resourcePath := strings.TrimPrefix(path, incomingProtectedResourceMetadataPath)
+		resource, ok := h.oauthResource(r.Context(), resourcePath)
+		if !ok && dcr {
+			resource, ok = h.dcrResource(r, resourcePath)
+		}
+		if ok {
+			document = incomingResourceMetadata{
+				Resource:             resource,
+				AuthorizationServers: []string{h.origin},
+				BearerMethods:        []string{"header"},
+			}
 		}
 	}
 	if document == nil {
@@ -123,8 +157,11 @@ func (h *incomingHandler) serveOAuthDiscovery(w http.ResponseWriter, r *http.Req
 
 // IsIncomingOAuthEndpoint reports which paths belong to the OAuth protocol handlers.
 func IsIncomingOAuthEndpoint(path string) bool {
-	return path == incomingTokenPath || isIncomingOAuthDiscoveryPath(path)
+	return path == incomingTokenPath || IsIncomingOAuthRegistrationPath(path) || isIncomingOAuthDiscoveryPath(path)
 }
+
+// IsIncomingOAuthRegistrationPath identifies the registration route before URL cleanup.
+func IsIncomingOAuthRegistrationPath(path string) bool { return path == incomingRegistrationPath }
 
 func isIncomingOAuthDiscoveryPath(path string) bool {
 	return path == incomingAuthorizationMetadataPath || path == incomingProtectedResourceMetadataPath ||
@@ -136,7 +173,11 @@ func (h *incomingHandler) unauthorized(w http.ResponseWriter, r *http.Request) {
 	// The metadata resource must match the URL that produced the challenge.
 	if r.URL.RawQuery == "" && !r.URL.ForceQuery {
 		path := r.URL.EscapedPath()
-		if _, ok := h.oauthResource(r.Context(), path); ok {
+		_, ok := h.oauthResource(r.Context(), path)
+		if !ok {
+			_, ok = h.dcrResource(r, path)
+		}
+		if ok {
 			challenge += ` resource_metadata="` + h.origin + incomingProtectedResourceMetadataPath + path + `"`
 		}
 	}

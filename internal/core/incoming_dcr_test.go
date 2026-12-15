@@ -15,6 +15,111 @@ const (
 	dcrTestBody   = `{"redirect_uris":["https://client.example.test/callback"],"token_endpoint_auth_method":"none"}`
 )
 
+func TestIncomingDCRWriteDeadline(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		t.Run(driver, func(t *testing.T) {
+			cfg := storageConfig(t, driver)
+			s := openDCRTestCore(t, cfg)
+			blocker := openDCRTestCore(t, cfg)
+			o := newDCRTestOAuth(t, s, dcrTestIssuer)
+			checkAccountErr(t, o.SetIncomingDCREnabled(t.Context(), true), nil)
+			tx, err := blocker.db.BeginTx(t.Context(), nil)
+			checkAccountErr(t, err, nil)
+			defer tx.Rollback()
+			checkAccountErr(t, lockIncomingDCR(t.Context(), tx), nil)
+			const limit = 300 * time.Millisecond
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
+			defer cancel()
+			start := time.Now()
+			client, err := o.RegisterIncomingDCRClient(ctx, []byte(dcrTestBody))
+			if err == nil || client.ID != "" || time.Since(start) > 3*limit {
+				t.Fatalf("registry did not honor DB deadline: duration %v, error %v", time.Since(start), err)
+			}
+			checkAccountErr(t, tx.Rollback(), nil)
+			var count int
+			checkAccountErr(t, s.db.QueryRowContext(t.Context(), "SELECT count(*) FROM bridge_incoming_dcr_clients").Scan(&count), nil)
+			if count != 0 {
+				t.Fatal("canceled registration left a row")
+			}
+			_, err = o.RegisterIncomingDCRClient(t.Context(), []byte(dcrTestBody))
+			checkAccountErr(t, err, nil)
+		})
+	}
+}
+
+func TestIncomingDCRSQLiteModeDeadline(t *testing.T) {
+	cfg := storageConfig(t, "sqlite")
+	s := openDCRTestCore(t, cfg)
+	blocker := openDCRTestCore(t, cfg)
+	o := newDCRTestOAuth(t, s, dcrTestIssuer)
+	checkAccountErr(t, o.SetIncomingDCREnabled(t.Context(), true), nil)
+	conn, err := blocker.db.Conn(t.Context())
+	checkAccountErr(t, err, nil)
+	defer conn.Close()
+	dcrTestExec(t, conn, "BEGIN EXCLUSIVE")
+	defer conn.ExecContext(context.Background(), "ROLLBACK")
+
+	const limit = 300 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), limit)
+	defer cancel()
+	start := time.Now()
+	enabled, err := o.IncomingDCREnabled(ctx)
+	if err == nil || enabled || time.Since(start) > 3*limit {
+		t.Fatalf("mode check did not honor DB deadline: duration %v, error %v", time.Since(start), err)
+	}
+	dcrTestExec(t, conn, "ROLLBACK")
+	var restored int
+	checkAccountErr(t, s.db.QueryRowContext(t.Context(), "PRAGMA busy_timeout").Scan(&restored), nil)
+	if restored != 5000 {
+		t.Fatalf("registry operation left busy_timeout=%d", restored)
+	}
+	enabled, err = o.IncomingDCREnabled(t.Context())
+	if err != nil || !enabled {
+		t.Fatal("could not reuse SQLite connection after expired registry check", err)
+	}
+}
+
+func TestIncomingDCRSQLiteCommitDeadline(t *testing.T) {
+	cfg := storageConfig(t, "sqlite")
+	s := openDCRTestCore(t, cfg)
+	reader := openDCRTestCore(t, cfg)
+	o := newDCRTestOAuth(t, s, dcrTestIssuer)
+	checkAccountErr(t, o.SetIncomingDCREnabled(t.Context(), true), nil)
+	tx, err := reader.db.BeginTx(t.Context(), nil)
+	checkAccountErr(t, err, nil)
+	defer tx.Rollback()
+	var count int
+	const countClients = "SELECT count(*) FROM bridge_incoming_dcr_clients"
+	checkAccountErr(t, tx.QueryRowContext(t.Context(), countClients).Scan(&count), nil)
+
+	const limit = 300 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), limit)
+	defer cancel()
+	start := time.Now()
+	reachedWrite := false
+	client, err := o.registerIncomingDCRClient(ctx, []byte(dcrTestBody), func() time.Time {
+		reachedWrite = true
+		return time.Now()
+	})
+	if !reachedWrite || err == nil || client.ID != "" || time.Since(start) > 3*limit {
+		t.Fatalf("reader did not block a bounded DCR commit: duration %v, error %v", time.Since(start), err)
+	}
+	// An unclean SQLite rollback would expose the uncommitted row to the
+	// writer connection itself on this read, despite the failed result.
+	checkAccountErr(t, s.db.QueryRowContext(t.Context(), countClients).Scan(&count), nil)
+	if count != 0 {
+		t.Fatal("DCR connection retained an uncommitted registration")
+	}
+	checkAccountErr(t, tx.Rollback(), nil)
+	var timeout int
+	checkAccountErr(t, s.db.QueryRowContext(t.Context(), "PRAGMA busy_timeout").Scan(&timeout), nil)
+	if timeout != 5000 {
+		t.Fatalf("failed commit left busy_timeout=%d", timeout)
+	}
+	_, err = o.RegisterIncomingDCRClient(t.Context(), []byte(dcrTestBody))
+	checkAccountErr(t, err, nil)
+}
+
 func TestIncomingDCRMetadata(t *testing.T) {
 	tests := []struct {
 		name, body string

@@ -4,15 +4,19 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"modernc.org/sqlite"
 )
 
 const (
@@ -261,7 +265,7 @@ func prepareIncomingDCRSchema(ctx context.Context, tx *sql.Tx) error {
 
 // Acquire after the account and OAuth artifact locks when called from the token
 // transaction. Configuration and registry writes never take those locks.
-func lockIncomingDCR(ctx context.Context, tx *sql.Tx) error {
+func lockIncomingDCR(ctx context.Context, tx executor) error {
 	var id int
 	return tx.QueryRowContext(ctx, "UPDATE bridge_incoming_dcr_control SET id=id WHERE id=1 RETURNING id").Scan(&id)
 }
@@ -284,6 +288,17 @@ func (o *IncomingOAuth) dcrEnabled(ctx context.Context, db executor) (bool, erro
 func (o *IncomingOAuth) IncomingDCREnabled(ctx context.Context) (bool, error) {
 	if o.dcrStaticIDConflict() {
 		return false, ErrDCRStaticIDConflict
+	}
+	if _, bounded := ctx.Deadline(); bounded && o.core.incomingDCRSQLite() {
+		conn, err := o.core.openIncomingDCRSQLite(ctx)
+		if err != nil {
+			return false, err
+		}
+		defer conn.close()
+		if err := conn.limitBusyWait(ctx); err != nil {
+			return false, err
+		}
+		return o.dcrEnabled(ctx, conn)
 	}
 	return o.dcrEnabled(ctx, o.core.db)
 }
@@ -326,7 +341,9 @@ func (o *IncomingOAuth) registerIncomingDCRClient(ctx context.Context, body []by
 	}
 	var client IncomingDCRClient
 	var atCapacity bool
-	err = o.core.write(ctx, func(tx *sql.Tx) error {
+	// Registration only touches the registry, whose database lock serializes
+	// writes. The HTTP deadline must also cover waiting for the DB connection.
+	err = o.core.writeIncomingDCRRegistration(ctx, func(tx executor) error {
 		if err := lockIncomingDCR(ctx, tx); err != nil {
 			return err
 		}
@@ -364,6 +381,117 @@ func (o *IncomingOAuth) registerIncomingDCRClient(ctx context.Context, body []by
 		return IncomingDCRClient{}, ErrDCRCapacity
 	}
 	return client, nil
+}
+
+func (s *Core) writeIncomingDCRRegistration(ctx context.Context, fn func(executor) error) error {
+	if !s.incomingDCRSQLite() {
+		return s.writeTransaction(ctx, func(tx *sql.Tx) error { return fn(tx) })
+	}
+	conn, err := s.openIncomingDCRSQLite(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.close()
+	if err := conn.limitBusyWait(ctx); err != nil {
+		return err
+	}
+
+	// SQLite busy waits use the remaining timeout. Keep control statements
+	// outside driver-level interruption so their result reports whether they
+	// actually ran. A busy COMMIT leaves the transaction open, so explicitly
+	// roll it back before this connection can return to the pool.
+	control := context.WithoutCancel(ctx)
+	if _, err := conn.ExecContext(control, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			conn.rollback(control)
+		}
+	}()
+	if err := conn.limitBusyWait(ctx); err != nil {
+		return err
+	}
+	if err := fn(conn); err != nil {
+		return err
+	}
+	if err := conn.limitBusyWait(ctx); err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(control, "COMMIT")
+	committed = err == nil
+	return err
+}
+
+type incomingDCRSQLiteConn struct {
+	*sql.Conn
+	originalBusyTimeout int64
+	restoreBusyTimeout  bool
+}
+
+func (s *Core) incomingDCRSQLite() bool {
+	_, ok := s.db.Driver().(*sqlite.Driver)
+	return ok
+}
+
+func (s *Core) openIncomingDCRSQLite(ctx context.Context) (*incomingDCRSQLiteConn, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c := &incomingDCRSQLiteConn{Conn: conn}
+	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&c.originalBusyTimeout); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *incomingDCRSQLiteConn) limitBusyWait(ctx context.Context) error {
+	if deadline, ok := ctx.Deadline(); ok {
+		wait := max(int64(0), time.Until(deadline).Milliseconds())
+		if wait < c.originalBusyTimeout {
+			c.restoreBusyTimeout = true
+			if err := c.setBusyTimeout(ctx, wait); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+func (c *incomingDCRSQLiteConn) setBusyTimeout(ctx context.Context, milliseconds int64) error {
+	_, err := c.ExecContext(ctx, "PRAGMA busy_timeout="+strconv.FormatInt(milliseconds, 10))
+	return err
+}
+
+func (c *incomingDCRSQLiteConn) close() {
+	defer c.Conn.Close()
+	if c.restoreBusyTimeout {
+		if err := c.setBusyTimeout(context.Background(), c.originalBusyTimeout); err != nil {
+			c.discard()
+		}
+	}
+}
+
+func (c *incomingDCRSQLiteConn) discard() {
+	_ = c.Raw(func(any) error { return driver.ErrBadConn })
+	c.restoreBusyTimeout = false
+}
+
+func (c *incomingDCRSQLiteConn) rollback(ctx context.Context) {
+	if _, err := c.ExecContext(ctx, "ROLLBACK"); err == nil {
+		return
+	}
+	// SQLite can already have rolled back after an interrupted write. A
+	// deferred BEGIN proves the connection can start a fresh transaction.
+	if _, err := c.ExecContext(ctx, "BEGIN"); err == nil {
+		if _, err := c.ExecContext(ctx, "ROLLBACK"); err == nil {
+			return
+		}
+	}
+	c.discard()
 }
 
 // activeIncomingDCRClient reads the mode and client in one statement. Mutating
@@ -425,7 +553,7 @@ func (s *Core) cleanupIncomingDCRClients(ctx context.Context, now func() time.Ti
 	})
 }
 
-func cleanupIncomingDCRClients(ctx context.Context, tx *sql.Tx, now time.Time) error {
+func cleanupIncomingDCRClients(ctx context.Context, tx executor, now time.Time) error {
 	_, err := tx.ExecContext(ctx, "DELETE FROM bridge_incoming_dcr_clients WHERE used_at IS NULL AND issued_at<=$1", now.Add(-incomingDCRUnusedTTL).Unix())
 	return err
 }

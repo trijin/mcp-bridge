@@ -13,6 +13,21 @@ func (s *Core) IncomingOAuthResource(ctx context.Context, oauth *IncomingOAuth, 
 	if static, cimd, _ := oauth.IncomingOAuthModes(ctx); !static && !cimd {
 		return "", false
 	}
+	return s.incomingOAuthResource(ctx, oauth, path)
+}
+
+// IncomingDCRResource returns the resource identifier when this issuer has DCR enabled.
+func (s *Core) IncomingDCRResource(ctx context.Context, oauth *IncomingOAuth, path string) (string, bool) {
+	if !oauth.BoundTo(s) {
+		return "", false
+	}
+	if enabled, err := oauth.IncomingDCREnabled(ctx); err != nil || !enabled {
+		return "", false
+	}
+	return s.incomingOAuthResource(ctx, oauth, path)
+}
+
+func (s *Core) incomingOAuthResource(ctx context.Context, oauth *IncomingOAuth, path string) (string, bool) {
 	if path == "/mcp" {
 		return oauth.origin + path, true
 	}

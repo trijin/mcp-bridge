@@ -80,8 +80,7 @@ func (h *incomingHandler) serveOAuthToken(w http.ResponseWriter, r *http.Request
 		incomingDCRTokenClient(string) bool
 	})
 	dcrEnabled := supportsDCR && dcr.incomingDCROAuthTokenAvailable(r.Context(), h.origin)
-	dcrAuthority := r.Host == strings.TrimPrefix(h.origin, "https://") && r.URL.User == nil &&
-		(!r.URL.IsAbs() || r.URL.Scheme+"://"+r.URL.Host == h.origin)
+	dcrAuthority := h.incomingDCRAuthority(r)
 	if _, enabled := h.oauthResource(r.Context(), "/mcp"); !enabled && !(dcrEnabled && dcrAuthority) {
 		auto, ok := h.backend.(interface {
 			incomingAutoOAuthTokenAvailable(context.Context, string) bool

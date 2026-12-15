@@ -79,6 +79,7 @@ type incomingHandler struct {
 	catalogSessions statefulCatalogSessions
 	promptCatalogs  promptCatalogSubscriptions
 	completionRate  *rate.Limiter
+	dcrAdmission    incomingDCRAdmission
 }
 
 // NewMCPHandler serves MCP addresses and OAuth endpoints for a configured IncomingOAuth backend.
@@ -97,6 +98,7 @@ func NewManagedMCPHandler(backend IncomingBackend, publicBaseURL string) (http.H
 		catalogSessions: newStatefulCatalogSessions(),
 		promptCatalogs:  newPromptCatalogSubscriptions(),
 		completionRate:  rate.NewLimiter(20, 40),
+		dcrAdmission:    newIncomingDCRAdmission(),
 	}
 	if base, err := url.Parse(publicBaseURL); err == nil && base.Host != "" && (base.Scheme == "https" || base.Scheme == "http") {
 		h.origin = base.Scheme + "://" + base.Host
@@ -128,7 +130,7 @@ func NewManagedMCPHandler(backend IncomingBackend, publicBaseURL string) (http.H
 }
 
 func (h *incomingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.serveOAuthDiscovery(w, r) || h.serveOAuthToken(w, r) {
+	if h.serveOAuthDiscovery(w, r) || h.serveOAuthToken(w, r) || h.serveOAuthRegister(w, r) {
 		return
 	}
 	link := strings.TrimPrefix(r.URL.Path, "/mcp/")

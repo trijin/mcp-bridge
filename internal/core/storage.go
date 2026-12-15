@@ -212,6 +212,10 @@ func (s *Core) Close() error { return s.db.Close() }
 func (s *Core) write(ctx context.Context, fn func(*sql.Tx) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.writeTransaction(ctx, fn)
+}
+
+func (s *Core) writeTransaction(ctx context.Context, fn func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

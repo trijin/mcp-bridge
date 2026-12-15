@@ -220,6 +220,10 @@ func newHTTPHandlerWithCIMD(origin string, backend gateway.CoreBackend, refresh 
 			return
 		}
 		if aliasedBridgeOAuthPath(r.URL) {
+			if aliasedOAuthPath(r.URL, gateway.IsIncomingOAuthRegistrationPath) {
+				gateway.RejectIncomingOAuthRegistrationAlias(w, r)
+				return
+			}
 			http.NotFound(w, r)
 			return
 		}
