@@ -36,7 +36,13 @@ func (s *Core) NewIncomingOAuthWithAutoCIMD(origin string, clients []IncomingOAu
 	return o, nil
 }
 
-func oauthFlowKind(manual, automatic, staticKind, manualKind, autoKind string) string {
+func oauthFlowKind(dcr *IncomingDCRBinding, manual, automatic, staticKind, manualKind, autoKind, dcrKind string) string {
+	if dcr != nil {
+		if manual != "" || automatic != "" {
+			return ""
+		}
+		return dcrKind
+	}
 	if automatic != "" {
 		if manual != "" {
 			return ""
@@ -191,7 +197,7 @@ func (o *IncomingOAuth) BeginAutoConsent(ctx context.Context, session string, q 
 		return "", err
 	}
 	if _, valid := autoCIMDDomain(q.ClientID); !valid || !ValidIncomingCIMDCallback(q.RedirectURI) ||
-		q.CIMDGeneration != "" || o.autoLoader == nil || o.HasStaticClient(q.ClientID) {
+		q.DCR != nil || q.CIMDGeneration != "" || o.autoLoader == nil || o.HasStaticClient(q.ClientID) {
 		return "", ErrIncomingOAuthClient
 	}
 	return o.startConsent(ctx, session, q, true, "")

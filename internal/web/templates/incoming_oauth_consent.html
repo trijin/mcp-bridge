@@ -1,10 +1,11 @@
 {{define "content"}}
 {{$data := .Data}}
 <p>Клиент <strong>{{$data.ClientName}}</strong>{{if $data.ClientHost}} с домена <strong>{{$data.ClientHost}}</strong>{{end}} запрашивает доступ к {{if $data.Protected}}защищённой индивидуальной ссылке MCP{{if $data.LinkName}} <strong>{{$data.LinkName}}</strong>{{end}}{{else}}общему адресу <code>/mcp</code>{{end}}. Адрес возврата клиента — <strong>{{$data.CallbackHost}}</strong>.</p>
+{{if $data.DCR}}<p>Тип регистрации — DCR. Имя указано клиентом.</p>{{end}}
 {{if $data.Inactive}}
 <p class="alert">Индивидуальная ссылка больше недоступна.</p>
 {{else}}
-<p>{{if $data.Automatic}}Bridge повторно проверяет документ клиента при выдаче и обновлении доступа.{{else if $data.ClientHost}}Срок доступа CIMD ограничен закреплением клиента.{{else}}Клиент сможет обновлять доступ до 30 дней после обмена кода.{{end}} Отозвать авторизацию можно в разделе «Токены и ссылки».</p>
+<p>{{if $data.Automatic}}Bridge повторно проверяет документ клиента при выдаче и обновлении доступа. {{else if $data.ClientHost}}Срок доступа CIMD ограничен закреплением клиента. {{else if or (not $data.DCR) $data.DCRRefresh}}Клиент сможет обновлять доступ до 30 дней после обмена кода. {{end}}Отозвать авторизацию можно в разделе «Токены и ссылки».</p>
 {{if $data.Sources}}
 <form method="post" action="{{$data.Action}}" class="stack">
   {{template "csrf" .}}

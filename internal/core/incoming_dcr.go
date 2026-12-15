@@ -16,13 +16,45 @@ import (
 )
 
 const (
-	IncomingDCRBodyLimit = 32 * 1024
-	incomingDCRMaxDepth  = 16
-	incomingDCRMaxTotal  = 1024
-	incomingDCRMaxUnused = 256
-	incomingDCRUnusedTTL = 24 * time.Hour
-	incomingDCRPrefix    = "dcr_"
+	IncomingDCRClientIDLength = 47
+	IncomingDCRBodyLimit      = 32 * 1024
+	incomingDCRMaxDepth       = 16
+	incomingDCRMaxTotal       = 1024
+	incomingDCRMaxUnused      = 256
+	incomingDCRUnusedTTL      = 24 * time.Hour
+	incomingDCRPrefix         = "dcr_"
 )
+
+const (
+	oauthDCRConsentKind = "oauth-dcr-consent"
+	oauthDCRCodeKind    = "oauth-dcr-code"
+	oauthDCRAccessKind  = "oauth-dcr-access"
+	oauthDCRRefreshKind = "oauth-dcr-refresh"
+)
+
+// IncomingDCRBinding identifies the registration for the lifetime of an OAuth
+// flow and every token it issues. Other client profiles carry no DCR binding.
+type IncomingDCRBinding struct {
+	Issuer, ClientID string
+}
+
+func (b *IncomingDCRBinding) matches(other *IncomingDCRBinding) bool {
+	if b == nil || other == nil {
+		return b == other
+	}
+	return *b == *other
+}
+
+func (o *IncomingOAuth) dcrOAuthClient(ctx context.Context, db executor, binding *IncomingDCRBinding, id, callback string) (IncomingDCRClient, error) {
+	if binding == nil || binding.Issuer != o.origin || binding.ClientID != id {
+		return IncomingDCRClient{}, ErrIncomingOAuthClient
+	}
+	client, err := o.activeIncomingDCRClient(ctx, db, id, time.Now())
+	if errors.Is(err, ErrNotFound) || err == nil && !client.AllowsRedirect(callback) {
+		return IncomingDCRClient{}, ErrIncomingOAuthClient
+	}
+	return client, err
+}
 
 var (
 	ErrDCRInvalidClientMetadata = errors.New("invalid_client_metadata")

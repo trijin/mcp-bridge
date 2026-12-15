@@ -28,9 +28,10 @@ type incomingRefreshFamily struct {
 	ClientID, RedirectURI, Resource, LinkID string
 	Generation                              uint64
 	ExpiresAt                               int64
-	CIMDGeneration                          string `json:",omitempty"`
-	CIMDIssuer                              string `json:",omitempty"`
-	AutoGeneration                          string `json:",omitempty"`
+	CIMDGeneration                          string              `json:",omitempty"`
+	CIMDIssuer                              string              `json:",omitempty"`
+	AutoGeneration                          string              `json:",omitempty"`
+	DCR                                     *IncomingDCRBinding `json:",omitempty"`
 }
 
 type incomingRefreshClaims struct {
@@ -66,7 +67,7 @@ func (o *IncomingOAuth) openIncomingRefresh(token string) (incomingRefreshClaims
 	if err != nil {
 		return claims, "", ErrDenied
 	}
-	for _, kind := range []string{oauthRefreshKind, oauthCIMDRefreshKind, oauthAutoRefreshKind} {
+	for _, kind := range []string{oauthRefreshKind, oauthCIMDRefreshKind, oauthDCRRefreshKind, oauthAutoRefreshKind} {
 		if kind == oauthAutoRefreshKind && o.autoLoader == nil {
 			break
 		}
@@ -89,7 +90,7 @@ func (o *IncomingOAuth) incomingRefreshContext(kind string) []byte {
 }
 
 func (o *IncomingOAuth) startIncomingRefresh(ctx context.Context, tx *sql.Tx, owner string, record incomingCodeRecord, grantID string, expires int64) (string, error) {
-	kind := oauthFlowKind(record.CIMDGeneration, record.AutoGeneration, oauthRefreshKind, oauthCIMDRefreshKind, oauthAutoRefreshKind)
+	kind := oauthFlowKind(record.DCR, record.CIMDGeneration, record.AutoGeneration, oauthRefreshKind, oauthCIMDRefreshKind, oauthAutoRefreshKind, oauthDCRRefreshKind)
 	id := incomingRefreshID(kind, grantID)
 	if _, err := tx.ExecContext(ctx, "INSERT INTO bridge_tickets (digest,kind,owner,expires) VALUES ($1,$2,$3,$4)",
 		id, kind, owner, expires); err != nil {
@@ -97,9 +98,9 @@ func (o *IncomingOAuth) startIncomingRefresh(ctx context.Context, tx *sql.Tx, ow
 	}
 	family := incomingRefreshFamily{
 		ClientID: record.ClientID, RedirectURI: record.RedirectURI, Resource: record.Resource,
-		LinkID: record.LinkID, Generation: 1, ExpiresAt: expires,
+		LinkID: record.LinkID, Generation: 1, ExpiresAt: expires, DCR: record.DCR,
 	}
-	if kind != oauthRefreshKind {
+	if kind == oauthCIMDRefreshKind || kind == oauthAutoRefreshKind {
 		family.CIMDGeneration, family.AutoGeneration, family.CIMDIssuer = record.CIMDGeneration, record.AutoGeneration, o.origin
 	}
 	if err := o.core.store(ctx, tx, owner, kind, id, "", family); err != nil {
@@ -139,14 +140,15 @@ func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (In
 			return err
 		}
 		automatic := kind == oauthAutoRefreshKind
+		dcr := kind == oauthDCRRefreshKind
 		if family.ClientID != q.ClientID || family.Resource != q.Resource || claims.Generation > family.Generation ||
-			kind != oauthFlowKind(family.CIMDGeneration, family.AutoGeneration, oauthRefreshKind, oauthCIMDRefreshKind, oauthAutoRefreshKind) ||
-			kind != oauthRefreshKind && family.CIMDIssuer != o.origin ||
-			kind == oauthRefreshKind && family.CIMDIssuer != "" {
+			kind != oauthFlowKind(family.DCR, family.CIMDGeneration, family.AutoGeneration, oauthRefreshKind, oauthCIMDRefreshKind, oauthAutoRefreshKind, oauthDCRRefreshKind) ||
+			(kind == oauthCIMDRefreshKind || automatic) && family.CIMDIssuer != o.origin ||
+			(kind == oauthRefreshKind || dcr) && family.CIMDIssuer != "" {
 			return ErrDenied
 		}
 		request := IncomingOAuthRequest{ClientID: q.ClientID, RedirectURI: family.RedirectURI, CIMDGeneration: family.CIMDGeneration}
-		if !automatic {
+		if !automatic && !dcr {
 			if _, pin, err := o.boundClient(ctx, tx, request, false); err != nil || kind == oauthCIMDRefreshKind && !pin.Refresh {
 				return ErrDenied
 			}
@@ -166,11 +168,11 @@ func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (In
 		if grant.Kind != "oauth" || grant.ID != claims.GrantID || grant.LinkID != family.LinkID ||
 			family.ExpiresAt <= time.Now().Unix() ||
 			automatic && !grant.AutoCIMD.matches(o.origin, family.ClientID, family.AutoGeneration) ||
-			!automatic && grant.AutoCIMD != nil {
+			!automatic && grant.AutoCIMD != nil || !grant.DCR.matches(family.DCR) {
 			return ErrDenied
 		}
 		replay := claims.Generation < family.Generation
-		if replay && !automatic {
+		if replay && !automatic && !dcr {
 			if kind == oauthCIMDRefreshKind {
 				if _, pin, err := o.boundClient(ctx, tx, request, true); err != nil || !pin.Refresh || family.ExpiresAt <= time.Now().Unix() {
 					return ErrDenied
@@ -208,9 +210,24 @@ func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (In
 				return err
 			}
 		}
+		if dcr {
+			if err := lockIncomingDCR(ctx, tx); err != nil {
+				return err
+			}
+			client, err := o.dcrOAuthClient(ctx, tx, family.DCR, family.ClientID, family.RedirectURI)
+			if errors.Is(err, ErrIncomingOAuthClient) || err == nil && (client.UsedAt.IsZero() || !client.Refresh) {
+				return ErrDenied
+			}
+			if err != nil {
+				return err
+			}
+		}
 		now := time.Now()
 		if min(ticketExpires, family.ExpiresAt) <= now.Unix() {
 			return ErrDenied
+		}
+		if dcr && replay {
+			return remove(ctx, tx, claims.Owner, "grant", claims.GrantID)
 		}
 		expires := min(family.ExpiresAt, now.Add(oauthAccessTTL).Unix())
 		var binding *incomingAccessCIMD
@@ -249,7 +266,7 @@ func (o *IncomingOAuth) Refresh(ctx context.Context, q IncomingOAuthRefresh) (In
 		if err != nil {
 			return err
 		}
-		result.IncomingOAuthToken, err = o.issueIncomingAccess(ctx, tx, claims.Owner, claims.GrantID, family.Resource, expires, binding)
+		result.IncomingOAuthToken, err = o.issueIncomingAccess(ctx, tx, claims.Owner, claims.GrantID, family.Resource, expires, binding, family.DCR)
 		return err
 	})
 	if err != nil {

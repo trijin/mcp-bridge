@@ -21,6 +21,7 @@ type incomingConsentUpstream struct {
 type incomingConsentPage struct {
 	Action, ClientName, ClientHost, CallbackHost, LinkName, CatalogStamp string
 	Protected, All, Inactive, Automatic                                  bool
+	DCR, DCRRefresh                                                      bool
 	Upstreams                                                            []incomingConsentUpstream
 	Sources                                                              []grantSummary
 }
@@ -62,7 +63,7 @@ func (a *App) incomingConsent(w http.ResponseWriter, r *http.Request, handle str
 		a.failIncomingOAuth(w, r, err, incomingOAuthFlowDiagnostic(err, oauthContinuationError))
 		return
 	}
-	if request.Automatic && !a.incomingAutoAuthority(r) {
+	if request.Automatic && !a.incomingAutoAuthority(r) || request.DCR && !a.incomingDCRAuthority(r) {
 		http.NotFound(w, r)
 		return
 	}
@@ -70,7 +71,10 @@ func (a *App) incomingConsent(w http.ResponseWriter, r *http.Request, handle str
 		a.failIncomingOAuth(w, r, core.ErrDenied, oauthAccessError)
 		return
 	}
-	data := incomingConsentPage{Action: incomingConsentPath + handle, ClientName: request.ClientName, Protected: request.LinkID != "", Automatic: request.Automatic}
+	data := incomingConsentPage{
+		Action: incomingConsentPath + handle, ClientName: request.ClientName, Protected: request.LinkID != "",
+		Automatic: request.Automatic, DCR: request.DCR, DCRRefresh: request.DCRRefresh,
+	}
 	var approve bool
 	if r.Method == http.MethodPost {
 		approve, err = incomingConsentAction(r.PostForm, data.Protected)
@@ -166,6 +170,9 @@ func (a *App) renderIncomingConsent(w http.ResponseWriter, r *http.Request, acco
 		return
 	}
 	data.CallbackHost = callback.Host
+	if request.DCR {
+		data.CallbackHost = request.RedirectURI
+	}
 	if request.CIMD {
 		client, err := url.Parse(request.ClientID)
 		if err != nil {

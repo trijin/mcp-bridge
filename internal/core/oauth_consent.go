@@ -163,13 +163,15 @@ type IncomingOAuthRequest struct {
 	ClientID, RedirectURI, Resource string
 	Challenge, ChallengeMethod      string
 	State                           string
-	CIMDGeneration                  string `json:",omitempty"`
+	CIMDGeneration                  string              `json:",omitempty"`
+	DCR                             *IncomingDCRBinding `json:",omitempty"`
 }
 
 // IncomingOAuthConsent contains the fields needed to display the consent screen.
 type IncomingOAuthConsent struct {
 	ClientID, ClientName, RedirectURI, Resource, LinkID string
 	CIMD, Automatic                                     bool
+	DCR, DCRRefresh                                     bool
 }
 
 // IncomingOAuthDecision contains the trusted redirect parameters. An empty Code is a denial.
@@ -189,12 +191,13 @@ type incomingConsentRecord struct {
 // ClientID, RedirectURI, Resource, and Challenge when redeeming the code.
 type incomingCodeRecord struct {
 	ClientID, RedirectURI, Resource, Challenge string
-	LinkID                                     string  `json:",omitempty"`
-	Policy                                     *Policy `json:",omitempty"`
-	AccessDigest                               string  `json:",omitempty"`
-	GrantID                                    string  `json:",omitempty"`
-	CIMDGeneration                             string  `json:",omitempty"`
-	AutoGeneration                             string  `json:",omitempty"`
+	LinkID                                     string              `json:",omitempty"`
+	Policy                                     *Policy             `json:",omitempty"`
+	AccessDigest                               string              `json:",omitempty"`
+	GrantID                                    string              `json:",omitempty"`
+	CIMDGeneration                             string              `json:",omitempty"`
+	AutoGeneration                             string              `json:",omitempty"`
+	DCR                                        *IncomingDCRBinding `json:",omitempty"`
 }
 
 func (o *IncomingOAuth) requestClient(q IncomingOAuthRequest) (IncomingOAuthClient, error) {
@@ -262,7 +265,7 @@ func (o *IncomingOAuth) startConsent(ctx context.Context, session string, q Inco
 			if linkOwner != owner || g.Kind != "link" || !g.Protected || q.Resource != common+"/"+g.Secret {
 				return ErrDenied
 			}
-			if automatic {
+			if automatic || q.DCR != nil {
 				live, err := o.core.lockGrant(ctx, tx, owner, g.ID)
 				if errors.Is(err, ErrNotFound) {
 					return ErrDenied
@@ -295,10 +298,18 @@ func (o *IncomingOAuth) startConsent(ctx context.Context, session string, q Inco
 		if err := o.pruneExpired(ctx, tx, owner); err != nil {
 			return err
 		}
+		if q.DCR != nil {
+			if err := lockIncomingDCR(ctx, tx); err != nil {
+				return err
+			}
+			if sessionExpires <= time.Now().Unix() {
+				return ErrDenied
+			}
+		}
 		if _, _, err := o.boundClient(ctx, tx, q, true); err != nil {
 			return err
 		}
-		kind := incomingOAuthRecordKind(q.CIMDGeneration, oauthConsentKind, oauthCIMDConsentKind)
+		kind := oauthFlowKind(q.DCR, q.CIMDGeneration, "", oauthConsentKind, oauthCIMDConsentKind, oauthAutoConsentKind, oauthDCRConsentKind)
 		return o.saveFlowRecord(ctx, tx, owner, kind, token, oauthConsentTTL, record)
 	})
 	if err != nil {
@@ -313,11 +324,20 @@ func (o *IncomingOAuth) Consent(ctx context.Context, session, token string) (Inc
 	if err != nil {
 		return IncomingOAuthConsent{}, err
 	}
-	return IncomingOAuthConsent{
+	consent := IncomingOAuthConsent{
 		ClientID: client.ID, ClientName: client.Name, RedirectURI: record.Request.RedirectURI,
 		Resource: record.Request.Resource, LinkID: record.LinkID, CIMD: record.Request.CIMDGeneration != "" || record.AutoGeneration != "",
-		Automatic: record.AutoGeneration != "",
-	}, nil
+		Automatic: record.AutoGeneration != "", DCR: record.Request.DCR != nil,
+	}
+	if consent.DCR {
+		q := record.Request
+		dcr, err := o.dcrOAuthClient(ctx, o.core.db, q.DCR, q.ClientID, q.RedirectURI)
+		if err != nil {
+			return IncomingOAuthConsent{}, err
+		}
+		consent.DCRRefresh = dcr.Refresh
+	}
+	return consent, nil
 }
 
 func (o *IncomingOAuth) pendingConsent(ctx context.Context, db executor, session, token string) (incomingConsentRecord, IncomingOAuthClient, error) {
@@ -329,8 +349,8 @@ func (o *IncomingOAuth) pendingConsent(ctx context.Context, db executor, session
 		JOIN bridge_tickets t ON t.digest=r.id AND t.kind=r.kind AND t.owner=r.owner
 		JOIN bridge_tickets s ON s.owner=r.owner AND s.kind='session'
 		JOIN bridge_accounts a ON a.id=r.owner AND a.blocked=FALSE
-		WHERE s.digest=$1 AND r.kind IN ($2,$5,$6) AND r.id=$3 AND t.expires>$4 AND s.expires>$4`,
-		sessionID, oauthConsentKind, id, time.Now().Unix(), oauthCIMDConsentKind, oauthAutoConsentKind).Scan(&owner, &raw, &kind)
+		WHERE s.digest=$1 AND r.kind IN ($2,$5,$6,$7) AND r.id=$3 AND t.expires>$4 AND s.expires>$4`,
+		sessionID, oauthConsentKind, id, time.Now().Unix(), oauthCIMDConsentKind, oauthAutoConsentKind, oauthDCRConsentKind).Scan(&owner, &raw, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrDenied
 	}
@@ -347,7 +367,7 @@ func (o *IncomingOAuth) pendingConsent(ctx context.Context, db executor, session
 		(record.LinkID != "" && !strings.HasPrefix(record.Request.Resource, common+"/")) {
 		return incomingConsentRecord{}, IncomingOAuthClient{}, ErrDenied
 	}
-	if kind != oauthFlowKind(record.Request.CIMDGeneration, record.AutoGeneration, oauthConsentKind, oauthCIMDConsentKind, oauthAutoConsentKind) {
+	if kind != oauthFlowKind(record.Request.DCR, record.Request.CIMDGeneration, record.AutoGeneration, oauthConsentKind, oauthCIMDConsentKind, oauthAutoConsentKind, oauthDCRConsentKind) {
 		return incomingConsentRecord{}, IncomingOAuthClient{}, ErrDenied
 	}
 	if kind == oauthAutoConsentKind {
@@ -411,7 +431,7 @@ func (o *IncomingOAuth) decideConsent(ctx context.Context, session, token string
 		if record.LinkID != "" && (approve || record.AutoGeneration != "") {
 			var link Grant
 			var err error
-			if record.AutoGeneration != "" {
+			if record.AutoGeneration != "" || q.DCR != nil {
 				link, err = o.core.lockGrant(ctx, tx, owner, record.LinkID)
 			} else {
 				link, err = read[Grant](ctx, o.core, tx, owner, "grant", record.LinkID)
@@ -427,7 +447,7 @@ func (o *IncomingOAuth) decideConsent(ctx context.Context, session, token string
 			}
 		}
 		id := digest(token)
-		kind := oauthFlowKind(q.CIMDGeneration, record.AutoGeneration, oauthConsentKind, oauthCIMDConsentKind, oauthAutoConsentKind)
+		kind := oauthFlowKind(q.DCR, q.CIMDGeneration, record.AutoGeneration, oauthConsentKind, oauthCIMDConsentKind, oauthAutoConsentKind, oauthDCRConsentKind)
 		if kind == oauthAutoConsentKind {
 			consentExpires, err := lockOAuthFlowExpiry(ctx, tx, owner, kind, id)
 			if err != nil {
@@ -440,9 +460,10 @@ func (o *IncomingOAuth) decideConsent(ctx context.Context, session, token string
 				return err
 			}
 		}
+		var consentExpires int64
 		err = tx.QueryRowContext(ctx, `
 			DELETE FROM bridge_tickets WHERE digest=$1 AND kind=$2 AND owner=$3 AND expires>$4
-			RETURNING digest`, id, kind, owner, time.Now().Unix()).Scan(&id)
+			RETURNING expires`, id, kind, owner, time.Now().Unix()).Scan(&consentExpires)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrDenied
 		}
@@ -451,6 +472,14 @@ func (o *IncomingOAuth) decideConsent(ctx context.Context, session, token string
 		}
 		if err := remove(ctx, tx, owner, kind, id); err != nil {
 			return err
+		}
+		if q.DCR != nil {
+			if err := lockIncomingDCR(ctx, tx); err != nil {
+				return err
+			}
+			if min(sessionExpires, consentExpires) <= time.Now().Unix() {
+				return ErrDenied
+			}
 		}
 		if kind != oauthAutoConsentKind {
 			if _, _, err := o.boundClient(ctx, tx, q, true); err != nil {
@@ -462,10 +491,11 @@ func (o *IncomingOAuth) decideConsent(ctx context.Context, session, token string
 			return nil
 		}
 		result.Code = random()
-		codeKind := oauthFlowKind(q.CIMDGeneration, record.AutoGeneration, oauthCodeKind, oauthCIMDCodeKind, oauthAutoCodeKind)
+		codeKind := oauthFlowKind(q.DCR, q.CIMDGeneration, record.AutoGeneration, oauthCodeKind, oauthCIMDCodeKind, oauthAutoCodeKind, oauthDCRCodeKind)
 		code := incomingCodeRecord{
 			ClientID: q.ClientID, RedirectURI: q.RedirectURI, Resource: q.Resource, Challenge: q.Challenge,
 			LinkID: record.LinkID, Policy: policy, CIMDGeneration: q.CIMDGeneration, AutoGeneration: record.AutoGeneration,
+			DCR: q.DCR,
 		}
 		now := time.Now()
 		expires := now.Add(oauthCodeTTL).Unix()
@@ -528,11 +558,12 @@ func (o *IncomingOAuth) pruneExpired(ctx context.Context, tx *sql.Tx, owner stri
 	now := time.Now().Unix()
 	rows, err := tx.QueryContext(ctx, `
 		DELETE FROM bridge_tickets WHERE owner=$1 AND expires<=$2 AND digest IN (
-			SELECT digest FROM bridge_tickets WHERE owner=$1 AND kind IN ($3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AND expires<=$2
+			SELECT digest FROM bridge_tickets WHERE owner=$1 AND kind IN ($3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) AND expires<=$2
 			ORDER BY expires,digest LIMIT 32
 		) RETURNING digest,kind`, owner, now, oauthConsentKind, oauthCodeKind, oauthAccessKind, oauthRefreshKind,
 		oauthCIMDConsentKind, oauthCIMDCodeKind, oauthCIMDAccessKind, oauthCIMDRefreshKind,
-		oauthAutoConsentKind, oauthAutoCodeKind, oauthAutoAccessKind, oauthAutoRefreshKind, oauthAutoContinueKind)
+		oauthAutoConsentKind, oauthAutoCodeKind, oauthAutoAccessKind, oauthAutoRefreshKind, oauthAutoContinueKind,
+		oauthDCRConsentKind, oauthDCRCodeKind, oauthDCRAccessKind, oauthDCRRefreshKind)
 	if err != nil {
 		return err
 	}

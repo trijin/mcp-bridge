@@ -23,7 +23,7 @@ type incomingAutoContinuation struct {
 // An empty client ID checks availability alone. An active manual pin reserves
 // its exact ID even if the request uses a callback it does not authorize.
 func (o *IncomingOAuth) AutoConsentRevision(ctx context.Context, clientID string) (string, error) {
-	if o.autoLoader == nil || o.HasStaticClient(clientID) {
+	if o.autoLoader == nil || o.HasStaticClient(clientID) || IsIncomingDCRClientID(clientID) {
 		return "", ErrIncomingOAuthClient
 	}
 	var control, pins string
@@ -57,7 +57,7 @@ func (o *IncomingOAuth) PrepareAutoConsent(ctx context.Context, session string, 
 	if err := o.ValidateAuthorizationParameters(q); err != nil {
 		return "", err
 	}
-	if revision == "" || q.CIMDGeneration != "" || !ValidIncomingCIMDClientURL(q.ClientID) || !ValidIncomingCIMDCallback(q.RedirectURI) {
+	if revision == "" || q.DCR != nil || q.CIMDGeneration != "" || !ValidIncomingCIMDClientURL(q.ClientID) || !ValidIncomingCIMDCallback(q.RedirectURI) {
 		return "", ErrIncomingOAuthClient
 	}
 	token := random()

@@ -59,6 +59,9 @@ func newAuthorizeSeal() (cipher.AEAD, error) {
 }
 
 func (a *App) sealAuthorize(raw, csrf, generation string) string {
+	if core.IsIncomingDCRClientID(generation) {
+		return a.sealAuthorizePurpose(raw, a.dcrAuthorizePurpose(csrf), generation)
+	}
 	return a.sealAuthorizePurpose(raw, csrf, generation)
 }
 
@@ -69,12 +72,27 @@ func (a *App) sealAuthorizePurpose(raw, purpose, generation string) string {
 }
 
 func (a *App) openAuthorize(token, csrf string) (raw, generation string) {
-	return a.openAuthorizePurpose(token, csrf)
+	if csrf == "" {
+		return "", ""
+	}
+	raw, generation = a.openAuthorizePurpose(token, csrf)
+	if raw != "" && !core.IsIncomingDCRClientID(generation) {
+		return raw, generation
+	}
+	raw, generation = a.openAuthorizePurpose(token, a.dcrAuthorizePurpose(csrf))
+	if !core.IsIncomingDCRClientID(generation) {
+		return "", ""
+	}
+	return raw, generation
+}
+
+func (a *App) dcrAuthorizePurpose(csrf string) string {
+	return "dcr-login\x00" + a.config.PublicBaseURL + "\x00" + csrf
 }
 
 func (a *App) openAuthorizePurpose(token, purpose string) (raw, generation string) {
 	if a.authorizeSeal == nil || purpose == "" ||
-		len(token) > base64.RawURLEncoding.EncodedLen(8+44+maxAuthorizeQuery+a.authorizeSeal.Overhead()) {
+		len(token) > base64.RawURLEncoding.EncodedLen(8+core.IncomingDCRClientIDLength+1+maxAuthorizeQuery+a.authorizeSeal.Overhead()) {
 		return "", ""
 	}
 	value, err := base64.RawURLEncoding.Strict().DecodeString(token)
@@ -86,7 +104,8 @@ func (a *App) openAuthorizePurpose(token, purpose string) (raw, generation strin
 		return "", ""
 	}
 	generation, raw, ok := strings.Cut(string(payload[8:]), "\n")
-	if !ok || (generation != "" && len(generation) != 43) {
+	if !ok || len(raw) > maxAuthorizeQuery ||
+		(generation != "" && len(generation) != 43 && !core.IsIncomingDCRClientID(generation)) {
 		return "", ""
 	}
 	return raw, generation
@@ -110,7 +129,7 @@ func (a *App) cabinetLogin(w http.ResponseWriter, r *http.Request) {
 		a.failIncomingOAuth(w, r, core.ErrInvalid, oauthContinuationError)
 		return
 	}
-	if automatic && !a.incomingAutoAuthority(r) {
+	if automatic && !a.incomingAutoAuthority(r) || core.IsIncomingDCRClientID(generation) && !a.incomingDCRAuthority(r) {
 		http.NotFound(w, r)
 		return
 	}
@@ -162,7 +181,15 @@ func (a *App) authorizeRequest(w http.ResponseWriter, r *http.Request, query aut
 		a.failIncomingOAuth(w, r, core.ErrInvalid, oauthClientError)
 		return
 	}
-	request.CIMDGeneration = generation
+	if core.IsIncomingDCRClientID(generation) {
+		if !a.incomingDCRAuthority(r) {
+			http.NotFound(w, r)
+			return
+		}
+		request.DCR = &core.IncomingDCRBinding{Issuer: oauth.Origin(), ClientID: generation}
+	} else {
+		request.CIMDGeneration = generation
+	}
 	if wireCode, diagnostic := authorizeRequestError(oauth, query.values, request); wireCode != "" {
 		a.failIncomingAuthorize(w, r, request, core.ErrInvalid, wireCode, diagnostic)
 		return
@@ -279,9 +306,13 @@ func (a *App) failIncomingOAuth(w http.ResponseWriter, r *http.Request, err erro
 }
 
 func (a *App) failIncomingAuthorize(w http.ResponseWriter, r *http.Request, request core.IncomingOAuthRequest, err error, code string, diagnostic oauthDiagnostic) {
-	if request.CIMDGeneration != "" {
+	if request.CIMDGeneration != "" || request.DCR != nil {
 		current, err := a.config.IncomingOAuth.BindAuthorization(r.Context(), request)
-		if err != nil || current != request.CIMDGeneration {
+		expected := request.CIMDGeneration
+		if request.DCR != nil {
+			expected = request.DCR.ClientID
+		}
+		if err != nil || current != expected {
 			a.failIncomingOAuth(w, r, core.ErrInvalid, oauthClientError)
 			return
 		}

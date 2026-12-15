@@ -49,6 +49,18 @@ func (b CoreBackend) incomingAutoOAuthTokenAvailable(ctx context.Context, origin
 	return err == nil
 }
 
+func (b CoreBackend) incomingDCROAuthTokenAvailable(ctx context.Context, origin string) bool {
+	if !b.IncomingOAuth.AvailableOn(b.DB, origin) {
+		return false
+	}
+	enabled, err := b.IncomingOAuth.IncomingDCREnabled(ctx)
+	return err == nil && enabled
+}
+
+func (b CoreBackend) incomingDCRTokenClient(id string) bool {
+	return core.IsIncomingDCRClientID(id) && !b.IncomingOAuth.HasStaticClient(id)
+}
+
 func (h *incomingHandler) serveOAuthToken(w http.ResponseWriter, r *http.Request) bool {
 	if r.URL.Path != incomingTokenPath {
 		return false
@@ -63,7 +75,14 @@ func (h *incomingHandler) serveOAuthToken(w http.ResponseWriter, r *http.Request
 		http.NotFound(w, r)
 		return true
 	}
-	if _, enabled := h.oauthResource(r.Context(), "/mcp"); !enabled {
+	dcr, supportsDCR := h.backend.(interface {
+		incomingDCROAuthTokenAvailable(context.Context, string) bool
+		incomingDCRTokenClient(string) bool
+	})
+	dcrEnabled := supportsDCR && dcr.incomingDCROAuthTokenAvailable(r.Context(), h.origin)
+	dcrAuthority := r.Host == strings.TrimPrefix(h.origin, "https://") && r.URL.User == nil &&
+		(!r.URL.IsAbs() || r.URL.Scheme+"://"+r.URL.Host == h.origin)
+	if _, enabled := h.oauthResource(r.Context(), "/mcp"); !enabled && !(dcrEnabled && dcrAuthority) {
 		auto, ok := h.backend.(interface {
 			incomingAutoOAuthTokenAvailable(context.Context, string) bool
 		})
@@ -87,6 +106,10 @@ func (h *incomingHandler) serveOAuthToken(w http.ResponseWriter, r *http.Request
 		return true
 	}
 	grantType, clientID, resource := form.Get("grant_type"), form.Get("client_id"), form.Get("resource")
+	if supportsDCR && !dcrAuthority && dcr.incomingDCRTokenClient(clientID) {
+		http.NotFound(w, r)
+		return true
+	}
 	var token core.IncomingOAuthTokens
 	var err error
 	scope := form.Get("scope")

@@ -134,18 +134,37 @@ func (o *IncomingOAuth) CheckCIMDCatalog(ctx context.Context) error {
 }
 
 func (o *IncomingOAuth) HasStaticClient(id string) bool {
+	if o == nil {
+		return false
+	}
 	_, exists := o.clients[id]
 	return exists
 }
 
-// BindAuthorization records the exact identity trusted by the browser flow.
-// An empty generation identifies the existing statically registered client.
+// BindAuthorization returns the discriminator stored in the browser login
+// seal: an empty string for static, the pin generation for CIMD, or the DCR ID.
 func (o *IncomingOAuth) BindAuthorization(ctx context.Context, q IncomingOAuthRequest) (string, error) {
+	if q.DCR != nil {
+		_, _, err := o.boundClient(ctx, o.core.db, q, false)
+		return q.DCR.ClientID, err
+	}
+	if IsIncomingDCRClientID(q.ClientID) && !o.HasStaticClient(q.ClientID) {
+		binding := &IncomingDCRBinding{Issuer: o.origin, ClientID: q.ClientID}
+		_, err := o.dcrOAuthClient(ctx, o.core.db, binding, q.ClientID, q.RedirectURI)
+		return q.ClientID, err
+	}
 	_, pin, err := o.resolveIncomingClient(ctx, o.core.db, q, false)
 	return pin.Generation, err
 }
 
 func (o *IncomingOAuth) boundClient(ctx context.Context, db executor, q IncomingOAuthRequest, lock bool) (IncomingOAuthClient, IncomingCIMDPin, error) {
+	if q.DCR != nil {
+		if q.CIMDGeneration != "" {
+			return IncomingOAuthClient{}, IncomingCIMDPin{}, ErrIncomingOAuthClient
+		}
+		client, err := o.dcrOAuthClient(ctx, db, q.DCR, q.ClientID, q.RedirectURI)
+		return IncomingOAuthClient{ID: client.ID, Name: client.Name, RedirectURIs: client.RedirectURIs}, IncomingCIMDPin{}, err
+	}
 	client, pin, err := o.resolveIncomingClient(ctx, db, q, lock && q.CIMDGeneration != "")
 	if err != nil || pin.Generation != q.CIMDGeneration {
 		return IncomingOAuthClient{}, IncomingCIMDPin{}, ErrIncomingOAuthClient

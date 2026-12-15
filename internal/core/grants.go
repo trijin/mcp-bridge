@@ -45,8 +45,9 @@ type Grant struct {
 	ID, Name, Kind, Secret string
 	Protected, Disabled    bool
 	Policy                 Policy
-	LinkID                 string             `json:",omitempty"`
-	AutoCIMD               *incomingAutoGrant `json:",omitempty"`
+	LinkID                 string              `json:",omitempty"`
+	AutoCIMD               *incomingAutoGrant  `json:",omitempty"`
+	DCR                    *IncomingDCRBinding `json:",omitempty"`
 }
 
 // CanCopyPolicy reports whether the grant is an active source of its own policy.
@@ -138,6 +139,7 @@ func (s *Core) saveGrant(ctx context.Context, owner string, g Grant, expected *G
 				return ErrInvalid
 			}
 			g.ID, g.Secret, g.AutoCIMD = random(), random(), nil
+			g.DCR = nil
 		} else {
 			old, err := s.lockGrant(ctx, tx, owner, g.ID)
 			if err != nil {
@@ -152,6 +154,7 @@ func (s *Core) saveGrant(ctx context.Context, owner string, g Grant, expected *G
 			g.Secret = old.Secret
 			g.LinkID = old.LinkID
 			g.AutoCIMD = old.AutoCIMD
+			g.DCR = old.DCR
 		}
 		if sourceID != "" && !sourceFirst {
 			var err error

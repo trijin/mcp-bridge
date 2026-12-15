@@ -15,9 +15,17 @@ func (a *App) incomingAutoAuthority(r *http.Request) bool {
 	return r.Host == strings.TrimPrefix(a.config.PublicBaseURL, "https://")
 }
 
+func (a *App) incomingDCRAuthority(r *http.Request) bool {
+	return a.incomingAutoAuthority(r) && r.URL.User == nil &&
+		(!r.URL.IsAbs() || r.URL.Scheme+"://"+r.URL.Host == a.config.PublicBaseURL)
+}
+
 func (a *App) incomingOAuthAvailable(r *http.Request) bool {
 	oauth := a.config.IncomingOAuth
 	if static, cimd, _ := oauth.IncomingOAuthModes(r.Context()); static || cimd {
+		return true
+	}
+	if enabled, err := oauth.IncomingDCREnabled(r.Context()); err == nil && enabled && a.incomingDCRAuthority(r) {
 		return true
 	}
 	_, err := oauth.AutoConsentRevision(r.Context(), "")
