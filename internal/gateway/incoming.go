@@ -77,6 +77,7 @@ type incomingHandler struct {
 	forms           pendingForms
 	catalogs        catalogSubscriptions
 	catalogSessions statefulCatalogSessions
+	promptCatalogs  promptCatalogSubscriptions
 	completionRate  *rate.Limiter
 }
 
@@ -94,6 +95,7 @@ func NewManagedMCPHandler(backend IncomingBackend, publicBaseURL string) (http.H
 		legacy:          make(map[string]*incomingLegacy),
 		catalogs:        newCatalogSubscriptions(),
 		catalogSessions: newStatefulCatalogSessions(),
+		promptCatalogs:  newPromptCatalogSubscriptions(),
 		completionRate:  rate.NewLimiter(20, 40),
 	}
 	if base, err := url.Parse(publicBaseURL); err == nil && base.Host != "" && (base.Scheme == "https" || base.Scheme == "http") {
@@ -286,6 +288,7 @@ func (h *incomingHandler) server(id incomingIdentity, modern *modernToolForm, va
 	}
 	if completion == statelessCompletion {
 		capabilities.Tools.ListChanged = true
+		capabilities.Prompts.ListChanged = true
 	}
 	options := &mcp.ServerOptions{Logger: slog.New(slog.DiscardHandler), Capabilities: capabilities}
 	if completion == statefulCompletion {
@@ -307,6 +310,7 @@ func (h *incomingHandler) server(id incomingIdentity, modern *modernToolForm, va
 				if init, ok := result.(*mcp.InitializeResult); err == nil && ok && init != nil {
 					version := init.ProtocolVersion
 					init.Capabilities.Tools.ListChanged = false
+					init.Capabilities.Prompts.ListChanged = false
 					if completion == statefulCompletion && version == incomingStatefulCompletionVersion {
 						session := req.GetSession().(*mcp.ServerSession)
 						init.Capabilities.Tools.ListChanged = h.catalogSessions.add(session, id)

@@ -21,6 +21,7 @@ import (
 const (
 	catalogListenMethod      = "subscriptions/listen"
 	catalogChangedMethod     = "notifications/tools/list_changed"
+	promptChangedMethod      = "notifications/prompts/list_changed"
 	catalogPollInterval      = 15 * time.Second
 	catalogReadTimeout       = 2 * time.Second
 	catalogWriteTimeout      = 2 * time.Second
@@ -94,6 +95,7 @@ func (c *catalogSubscriptions) shutdown() {
 func (h *incomingHandler) shutdown(ctx context.Context) error {
 	h.catalogs.shutdown()
 	h.catalogSessions.shutdown()
+	poller := h.promptCatalogs.stop()
 	if err := h.forms.shutdown(ctx); err != nil {
 		return err
 	}
@@ -104,10 +106,13 @@ func (h *incomingHandler) shutdown(ctx context.Context) error {
 	}
 	select {
 	case <-h.catalogSessions.drained:
-		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	if poller != nil {
+		return poller.shutdown(ctx)
+	}
+	return nil
 }
 
 // Inspect only the selected modern method, then let the SDK validate and
@@ -302,6 +307,8 @@ func visibleCatalogFingerprint(ctx context.Context, a Access, version string) (c
 type catalogWatch struct {
 	previous catalogFingerprint
 	stop     context.CancelFunc
+	prompts  *promptCatalogWatch
+	initial  promptCatalogCandidate
 }
 
 func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdentity, writer *catalogListenWriter) {
@@ -317,7 +324,8 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 			if r.Params == nil || r.Params.Notifications == nil {
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "требуется фильтр уведомлений MCP"}
 			}
-			if !r.Params.Notifications.ToolsListChanged {
+			tools, prompts := r.Params.Notifications.ToolsListChanged, r.Params.Notifications.PromptsListChanged
+			if !tools && !prompts {
 				return next(ctx, method, req)
 			}
 			if !writer.admit() {
@@ -328,11 +336,21 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 			defer cancel()
 			stopShutdown := context.AfterFunc(h.catalogs.lifetime, cancel)
 			defer stopShutdown()
-			initial, err := h.catalogFingerprint(ctx, id, incomingStatelessVersion)
-			if err != nil || ctx.Err() != nil {
-				return nil, errCatalogListenUnavailable
+			watch := &catalogWatch{stop: cancel}
+			if prompts {
+				watch.prompts = h.newPromptCatalogWatch(ctx, id)
+				if watch.prompts == nil {
+					return nil, errCatalogListenUnavailable
+				}
+				defer watch.prompts.close()
 			}
-			watch := &catalogWatch{previous: initial, stop: cancel}
+			if tools {
+				initial, err := h.catalogFingerprint(ctx, id, incomingStatelessVersion)
+				if err != nil || ctx.Err() != nil {
+					return nil, errCatalogListenUnavailable
+				}
+				watch.previous = initial
+			}
 			return next(context.WithValue(ctx, catalogWatchKey{}, watch), method, req)
 		}
 	})
@@ -341,29 +359,51 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 	}
 	s.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			result, err := next(ctx, method, req)
 			ack, ok := req.GetParams().(*mcp.SubscriptionsAcknowledgedParams)
 			watch, _ := ctx.Value(catalogWatchKey{}).(*catalogWatch)
 			if !ok || watch == nil {
-				return result, err
+				return next(ctx, method, req)
 			}
 			defer watch.stop()
+			if ack.Notifications.PromptsListChanged && watch.prompts != nil {
+				admission, stopAdmission := context.WithTimeout(ctx, h.promptCatalogs.admitFor)
+				initial, err := watch.prompts.admit(admission, h.promptCatalogs.recheck)
+				stopAdmission()
+				if err != nil {
+					return nil, errCatalogListenUnavailable
+				}
+				watch.initial = initial
+			}
+			result, err := next(ctx, method, req)
 			if err != nil || writer.failed.Load() {
 				return result, err
 			}
-			notification := &mcp.ServerRequest[*mcp.ToolListChangedParams]{
-				Session: req.GetSession().(*mcp.ServerSession),
-				Params: &mcp.ToolListChangedParams{Meta: mcp.Meta{
-					mcp.MetaKeySubscriptionID: ack.GetMeta()[mcp.MetaKeySubscriptionID],
-				}},
-			}
-			h.watchCatalog(ctx, id, incomingStatelessVersion, watch.previous, writer.keepalive, func() (bool, error) {
-				_, err := next(ctx, catalogChangedMethod, notification)
+			session := req.GetSession().(*mcp.ServerSession)
+			meta := mcp.Meta{mcp.MetaKeySubscriptionID: ack.GetMeta()[mcp.MetaKeySubscriptionID]}
+			send := func(method string, message mcp.Request) (bool, error) {
+				_, err := next(ctx, method, message)
 				if err == nil && writer.failed.Load() {
 					err = io.ErrClosedPipe
 				}
 				return err == nil, err
-			})
+			}
+			var sendTools func() (bool, error)
+			if ack.Notifications.ToolsListChanged {
+				notification := &mcp.ServerRequest[*mcp.ToolListChangedParams]{
+					Session: session, Params: &mcp.ToolListChangedParams{Meta: meta},
+				}
+				sendTools = func() (bool, error) { return send(catalogChangedMethod, notification) }
+			}
+			if ack.Notifications.PromptsListChanged && watch.prompts != nil {
+				notification := &mcp.ServerRequest[*mcp.PromptListChangedParams]{
+					Session: session, Params: &mcp.PromptListChangedParams{Meta: meta},
+				}
+				h.watchPromptCatalog(ctx, watch, writer.keepalive, sendTools, func() (bool, error) {
+					return send(promptChangedMethod, notification)
+				})
+			} else if sendTools != nil {
+				h.watchCatalog(ctx, id, incomingStatelessVersion, watch.previous, writer.keepalive, sendTools)
+			}
 			return result, err
 		}
 	})
@@ -410,6 +450,25 @@ func (h *incomingHandler) catalogCandidate(ctx context.Context, id incomingIdent
 	return sum, ok, confirmed.Err()
 }
 
+func (h *incomingHandler) pollToolCatalog(ctx context.Context, id incomingIdentity, version string, previous *catalogFingerprint, send func() (bool, error)) error {
+	sum, err := h.catalogFingerprint(ctx, id, version)
+	if err != nil || sum == *previous {
+		return err
+	}
+	sum, confirmed, err := h.catalogCandidate(ctx, id, version)
+	if err != nil || !confirmed || sum == *previous {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sent, err := send()
+	if err == nil && sent {
+		*previous = sum
+	}
+	return err
+}
+
 func (h *incomingHandler) watchCatalog(ctx context.Context, id incomingIdentity, version string, previous catalogFingerprint, keepalive func() error, send func() (bool, error)) {
 	interval := h.catalogs.interval
 	timer := time.NewTimer(interval/2 + rand.N(interval/2))
@@ -420,27 +479,7 @@ func (h *incomingHandler) watchCatalog(ctx context.Context, id incomingIdentity,
 			return
 		case <-timer.C:
 		}
-		sum, err := h.catalogFingerprint(ctx, id, version)
-		if err != nil {
-			return
-		}
-		if sum != previous {
-			var confirmed bool
-			sum, confirmed, err = h.catalogCandidate(ctx, id, version)
-			if err != nil || ctx.Err() != nil {
-				return
-			}
-			if confirmed && sum != previous {
-				sent, err := send()
-				if err != nil {
-					return
-				}
-				if sent {
-					previous = sum
-				}
-			}
-		}
-		if ctx.Err() != nil {
+		if err := h.pollToolCatalog(ctx, id, version, &previous, send); err != nil || ctx.Err() != nil {
 			return
 		}
 		if err := keepalive(); err != nil {

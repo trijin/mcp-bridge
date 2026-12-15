@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strings"
 )
 
 const (
@@ -22,14 +23,46 @@ type promptSnapshotSource struct {
 }
 
 func (h *incomingHandler) newPromptPoller() *promptPoller {
+	source := h.newPromptSnapshotSource()
+	return newPromptPoller(defaultPromptPollLimits, source.key, source.scan)
+}
+
+func (h *incomingHandler) newPromptSnapshotSource() *promptSnapshotSource {
 	source := &promptSnapshotSource{h: h}
 	rand.Read(source.secret[:])
-	return newPromptPoller(defaultPromptPollLimits, source.key, source.scan)
+	return source
 }
 
 func (s *promptSnapshotSource) key(ctx context.Context, id incomingIdentity, upstream string) (promptPollKey, error) {
 	key, _, _, err := s.resolve(ctx, id, upstream)
 	return key, err
+}
+
+// projection resolves the entire grant once, with one network policy for all
+// visible upstreams. The poller independently checks borrowed access again.
+func (s *promptSnapshotSource) projection(ctx context.Context, id incomingIdentity) ([]promptPollKey, error) {
+	a, err := s.h.resolve(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	var keys []promptPollKey
+	var policy NetworkPolicy
+	for _, u := range a.Upstreams {
+		if !u.ResourcesAndPrompts {
+			continue
+		}
+		if len(keys) == 0 {
+			policy, err = s.h.backend.NetworkPolicy(ctx)
+			if err != nil {
+				return nil, errIncomingFeature
+			}
+		}
+		keys = append(keys, s.generation(id.account, u, policy))
+	}
+	slices.SortFunc(keys, func(a, b promptPollKey) int {
+		return strings.Compare(a.target.upstream, b.target.upstream)
+	})
+	return keys, ctx.Err()
 }
 
 func (s *promptSnapshotSource) resolve(ctx context.Context, id incomingIdentity, upstream string,

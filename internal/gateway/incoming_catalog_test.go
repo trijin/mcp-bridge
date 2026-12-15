@@ -197,12 +197,17 @@ func (s *catalogTestStream) metadata(raw json.RawMessage) featureFields {
 
 func (s *catalogTestStream) ack(wantTools bool) {
 	s.t.Helper()
-	f := s.data()
-	p := s.metadata(f.Params)
 	want := "{}"
 	if wantTools {
 		want = catalogTestFilter
 	}
+	s.ackFilter(want)
+}
+
+func (s *catalogTestStream) ackFilter(want string) {
+	s.t.Helper()
+	f := s.data()
+	p := s.metadata(f.Params)
 	if f.Method != "notifications/subscriptions/acknowledged" || string(p["notifications"]) != want {
 		s.t.Fatalf("unexpected ACK: %q %s", f.Method, f.Params)
 	}
@@ -210,8 +215,13 @@ func (s *catalogTestStream) ack(wantTools bool) {
 
 func (s *catalogTestStream) event() {
 	s.t.Helper()
+	s.eventMethod(catalogChangedMethod)
+}
+
+func (s *catalogTestStream) eventMethod(method string) {
+	s.t.Helper()
 	f := s.data()
-	if f.Method != catalogChangedMethod || len(s.metadata(f.Params)) != 1 {
+	if f.Method != method || len(s.metadata(f.Params)) != 1 {
 		s.t.Fatalf("unexpected change notification %q %s", f.Method, f.Params)
 	}
 }
@@ -267,7 +277,7 @@ func TestIncomingCatalogSubscriptionWire(t *testing.T) {
 		"Mcp-Protocol-Version": incomingStatelessVersion, "Mcp-Method": "server/discover",
 	})
 	if res.StatusCode != http.StatusOK || !strings.Contains(raw, `"tools":{"listChanged":true}`) ||
-		strings.Count(raw, `"listChanged":true`) != 1 {
+		!strings.Contains(raw, `"prompts":{"listChanged":true}`) || strings.Count(raw, `"listChanged":true`) != 2 {
 		t.Fatalf("unexpected discover response: %s", raw)
 	}
 
@@ -299,7 +309,7 @@ func TestIncomingCatalogSubscriptionWire(t *testing.T) {
 	}
 
 	s := openCatalogTestStream(t, endpoint, "", `"catalog"`, `{"toolsListChanged":true,"promptsListChanged":true,"resourceSubscriptions":["test:uri"]}`)
-	s.ack(true)
+	s.ackFilter(`{"toolsListChanged":true,"promptsListChanged":true}`)
 
 	for range catalogStreamsPerAccount - 1 {
 		other := openCatalogTestStream(t, endpoint, "", `8`, catalogTestFilter)
@@ -309,7 +319,7 @@ func TestIncomingCatalogSubscriptionWire(t *testing.T) {
 	if f := overflow.data(); len(f.Error) == 0 || string(f.ID) != "9" {
 		t.Fatalf("limit was not enforced before ACK: %+v", f)
 	}
-	empty := openCatalogTestStream(t, endpoint, "", `10`, `{"promptsListChanged":true,"resourcesListChanged":true}`)
+	empty := openCatalogTestStream(t, endpoint, "", `10`, `{"resourcesListChanged":true}`)
 	empty.ack(false)
 	empty.end()
 

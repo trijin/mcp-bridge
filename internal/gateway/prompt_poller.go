@@ -9,6 +9,7 @@ import (
 )
 
 var errPromptPollUnavailable = errors.New("наблюдение за списком промптов недоступно")
+var errPromptPollRebinding = errors.New("ожидается освобождение предыдущего поколения подключения")
 
 type promptTarget struct{ owner, upstream string }
 
@@ -117,6 +118,14 @@ func (p *promptPoller) watch(ctx context.Context, id incomingIdentity, upstream 
 	if err != nil {
 		return nil, err
 	}
+	return p.watchKey(ctx, id, key)
+}
+
+// Only a generation resolved for this identity may be passed here.
+func (p *promptPoller) watchKey(ctx context.Context, id incomingIdentity, key promptPollKey) (*promptPollLease, error) {
+	if id.account != key.target.owner {
+		return nil, errIncomingDenied
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.prune(time.Now())
@@ -133,8 +142,13 @@ func (p *promptPoller) watch(ctx context.Context, id incomingIdentity, upstream 
 	entry := p.entries[key]
 	if entry == nil {
 		target := p.targets[key.target]
-		if len(p.entries) >= p.limits.keys || owner.keys >= p.limits.accountKeys ||
-			target == nil && (len(p.targets) >= p.limits.targets || owner.targets >= p.limits.accountTargets) {
+		if len(p.entries) >= p.limits.keys || owner.keys >= p.limits.accountKeys {
+			if target != nil && target.keys > 0 {
+				return nil, errPromptPollRebinding
+			}
+			return nil, errPromptPollUnavailable
+		}
+		if target == nil && (len(p.targets) >= p.limits.targets || owner.targets >= p.limits.accountTargets) {
 			return nil, errPromptPollUnavailable
 		}
 		if target == nil {
@@ -164,6 +178,10 @@ func (p *promptPoller) watch(ctx context.Context, id incomingIdentity, upstream 
 func (l *promptPollLease) view() (promptPollState, bool, <-chan struct{}) {
 	l.p.mu.Lock()
 	defer l.p.mu.Unlock()
+	return l.viewLocked()
+}
+
+func (l *promptPollLease) viewLocked() (promptPollState, bool, <-chan struct{}) {
 	if l.stop == nil {
 		return promptPollState{}, false, l.done
 	}
@@ -213,15 +231,19 @@ func (l *promptPollLease) closeLocked() {
 	p.signal()
 }
 
-func (p *promptPoller) shutdown(ctx context.Context) error {
+func (p *promptPoller) stop() {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.cancel()
 	for _, entry := range p.entries {
 		for len(entry.leases) > 0 {
 			entry.leases[0].closeLocked()
 		}
 	}
-	p.mu.Unlock()
+}
+
+func (p *promptPoller) shutdown(ctx context.Context) error {
+	p.stop()
 	select {
 	case <-p.drained:
 		return nil
