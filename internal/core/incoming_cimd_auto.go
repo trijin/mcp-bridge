@@ -218,13 +218,7 @@ func (s *Core) InitializeIncomingAutoCIMD(ctx context.Context) error {
 func (s *Core) setIncomingAutoCIMD(ctx context.Context, enabled, initialOnly bool, actor string) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
 		if actor != "" {
-			var owner string
-			err := tx.QueryRowContext(ctx, `UPDATE bridge_accounts SET blocked=blocked
-				WHERE id=$1 AND admin=TRUE AND blocked=FALSE RETURNING id`, actor).Scan(&owner)
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrDenied
-			}
-			if err != nil {
+			if err := lockAdminAccount(ctx, tx, actor); err != nil {
 				return err
 			}
 		}

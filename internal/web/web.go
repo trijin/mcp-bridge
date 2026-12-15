@@ -21,7 +21,7 @@ import (
 	"mcp-bridge/internal/gateway"
 )
 
-//go:embed templates/base.html templates/home.html templates/auth.html templates/admin.html templates/admin_cimd.html templates/invite.html templates/secret.html templates/message.html templates/upstream.html templates/upstreams.html templates/grant.html templates/grants.html templates/policy.html templates/notifications.html templates/channel.html templates/inbox.html templates/debug.html templates/incoming_oauth_consent.html templates/incoming_oauth_grant.html static/bridge.css static/incoming_oauth_consent.js
+//go:embed templates/base.html templates/home.html templates/auth.html templates/admin.html templates/admin_cimd.html templates/admin_dcr.html templates/invite.html templates/secret.html templates/message.html templates/upstream.html templates/upstreams.html templates/grant.html templates/grants.html templates/policy.html templates/notifications.html templates/channel.html templates/inbox.html templates/debug.html templates/incoming_oauth_consent.html templates/incoming_oauth_grant.html static/bridge.css static/incoming_oauth_consent.js
 var webFiles embed.FS
 
 type Config struct {
@@ -102,7 +102,7 @@ func newApp(db *core.Core, cfg Config) (*App, error) {
 	if err := a.csrfOrigin.AddTrustedOrigin(cfg.PublicBaseURL); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"home", "auth", "admin", "admin_cimd", "invite", "secret", "message", "upstreams", "upstream", "grants", "grant", "policy", "notifications", "channel", "inbox", "debug", "incoming_oauth_consent", "incoming_oauth_grant"} {
+	for _, name := range []string{"home", "auth", "admin", "admin_cimd", "admin_dcr", "invite", "secret", "message", "upstreams", "upstream", "grants", "grant", "policy", "notifications", "channel", "inbox", "debug", "incoming_oauth_consent", "incoming_oauth_grant"} {
 		a.views[name], err = template.ParseFS(webFiles, "templates/base.html", "templates/"+name+".html")
 		if err != nil {
 			return nil, err
@@ -134,6 +134,8 @@ func (a *App) mountAccounts(login http.HandlerFunc) {
 	a.mux.HandleFunc("POST /admin/accounts/{id}", a.admin(a.adminManage))
 	a.mux.HandleFunc("GET /admin/cimd", a.admin(a.adminCIMDPage))
 	a.mux.HandleFunc("POST /admin/cimd", a.admin(a.adminCIMDAction))
+	a.mux.HandleFunc("GET "+IncomingDCRAdminPath, a.admin(a.adminDCRPage))
+	a.mux.HandleFunc("POST "+IncomingDCRAdminPath, a.admin(a.adminDCRAction))
 }
 
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -142,6 +144,10 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+	if r.URL.Path == IncomingDCRAdminPath && !a.canonicalIncomingDCRAdmin(r) {
+		http.NotFound(w, r)
+		return
+	}
 	if a.authorizeSeal != nil && path.Clean(r.URL.Path) == incomingAuthorizePath {
 		a.incomingAuthorize(w, r)
 		return

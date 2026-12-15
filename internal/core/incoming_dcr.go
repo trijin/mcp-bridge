@@ -263,8 +263,7 @@ func prepareIncomingDCRSchema(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// Acquire after the account and OAuth artifact locks when called from the token
-// transaction. Configuration and registry writes never take those locks.
+// Take any required account and OAuth artifact locks before this registry lock.
 func lockIncomingDCR(ctx context.Context, tx executor) error {
 	var id int
 	return tx.QueryRowContext(ctx, "UPDATE bridge_incoming_dcr_control SET id=id WHERE id=1 RETURNING id").Scan(&id)
@@ -306,10 +305,26 @@ func (o *IncomingOAuth) IncomingDCREnabled(ctx context.Context) (bool, error) {
 // SetIncomingDCREnabled is for trusted application control. The caller must
 // authorize an operator before exposing it through an administrative surface.
 func (o *IncomingOAuth) SetIncomingDCREnabled(ctx context.Context, enabled bool) error {
-	if enabled && o.dcrStaticIDConflict() {
-		return ErrDCRStaticIDConflict
+	return o.setIncomingDCREnabled(ctx, "", enabled)
+}
+
+func (o *IncomingOAuth) SetIncomingDCREnabledAsAdmin(ctx context.Context, actor string, enabled bool) error {
+	if actor == "" {
+		return ErrDenied
 	}
-	return o.core.write(ctx, func(tx *sql.Tx) error {
+	return o.setIncomingDCREnabled(ctx, actor, enabled)
+}
+
+func (o *IncomingOAuth) setIncomingDCREnabled(ctx context.Context, actor string, enabled bool) error {
+	return o.core.writeIncomingDCR(ctx, func(tx executor) error {
+		if actor != "" {
+			if err := lockAdminAccount(ctx, tx, actor); err != nil {
+				return err
+			}
+		}
+		if enabled && o.dcrStaticIDConflict() {
+			return ErrDCRStaticIDConflict
+		}
 		if err := lockIncomingDCR(ctx, tx); err != nil {
 			return err
 		}
@@ -343,7 +358,7 @@ func (o *IncomingOAuth) registerIncomingDCRClient(ctx context.Context, body []by
 	var atCapacity bool
 	// Registration only touches the registry, whose database lock serializes
 	// writes. The HTTP deadline must also cover waiting for the DB connection.
-	err = o.core.writeIncomingDCRRegistration(ctx, func(tx executor) error {
+	err = o.core.writeIncomingDCR(ctx, func(tx executor) error {
 		if err := lockIncomingDCR(ctx, tx); err != nil {
 			return err
 		}
@@ -383,7 +398,7 @@ func (o *IncomingOAuth) registerIncomingDCRClient(ctx context.Context, body []by
 	return client, nil
 }
 
-func (s *Core) writeIncomingDCRRegistration(ctx context.Context, fn func(executor) error) error {
+func (s *Core) writeIncomingDCR(ctx context.Context, fn func(executor) error) error {
 	if !s.incomingDCRSQLite() {
 		return s.writeTransaction(ctx, func(tx *sql.Tx) error { return fn(tx) })
 	}
@@ -527,10 +542,26 @@ func (o *IncomingOAuth) activeIncomingDCRClient(ctx context.Context, db executor
 // RevokeIncomingDCRClient removes a registration from any issuer. The caller
 // must authorize an operator before invoking this registry-wide operation.
 func (s *Core) RevokeIncomingDCRClient(ctx context.Context, id string) error {
-	if !IsIncomingDCRClientID(id) {
-		return ErrNotFound
+	return s.revokeIncomingDCRClient(ctx, "", id)
+}
+
+func (s *Core) RevokeIncomingDCRClientAsAdmin(ctx context.Context, actor, id string) error {
+	if actor == "" {
+		return ErrDenied
 	}
-	return s.write(ctx, func(tx *sql.Tx) error {
+	return s.revokeIncomingDCRClient(ctx, actor, id)
+}
+
+func (s *Core) revokeIncomingDCRClient(ctx context.Context, actor, id string) error {
+	return s.writeIncomingDCR(ctx, func(tx executor) error {
+		if actor != "" {
+			if err := lockAdminAccount(ctx, tx, actor); err != nil {
+				return err
+			}
+		}
+		if !IsIncomingDCRClientID(id) {
+			return ErrNotFound
+		}
 		if err := lockIncomingDCR(ctx, tx); err != nil {
 			return err
 		}
@@ -545,7 +576,7 @@ func (s *Core) CleanupIncomingDCRClients(ctx context.Context) error {
 }
 
 func (s *Core) cleanupIncomingDCRClients(ctx context.Context, now func() time.Time) error {
-	return s.write(ctx, func(tx *sql.Tx) error {
+	return s.writeIncomingDCR(ctx, func(tx executor) error {
 		if err := lockIncomingDCR(ctx, tx); err != nil {
 			return err
 		}

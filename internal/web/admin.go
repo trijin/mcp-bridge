@@ -30,6 +30,7 @@ type adminData struct {
 	CIDRs                string
 	Modes, Registrations []choice
 	Accounts             []managedAccount
+	ShowDCR              bool
 }
 
 func (a *App) adminPage(w http.ResponseWriter, r *http.Request, account core.Account) {
@@ -43,7 +44,8 @@ func (a *App) adminPage(w http.ResponseWriter, r *http.Request, account core.Acc
 		a.fail(w, r, err)
 		return
 	}
-	info := adminData{Settings: settings, CIDRs: strings.Join(settings.AllowedCIDRs, "\n"), Modes: networkModes, Registrations: registrations}
+	info := adminData{Settings: settings, CIDRs: strings.Join(settings.AllowedCIDRs, "\n"), Modes: networkModes, Registrations: registrations,
+		ShowDCR: a.config.IncomingOAuth.AvailableOn(a.db, a.config.PublicBaseURL)}
 	for _, person := range accounts {
 		info.Accounts = append(info.Accounts, managedAccount{Account: person, Locked: a.db.AdminRoleProtected(person)})
 	}

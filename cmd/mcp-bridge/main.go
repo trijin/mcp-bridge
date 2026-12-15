@@ -103,6 +103,7 @@ func serve(ctx context.Context, cfg config, db *core.Core) error {
 	workers.Go(func() { runTargetChecks(jobs, db, catalogInterval, catalogTimeout, refresh) })
 	workers.Go(func() { runTargetChecks(jobs, db, cfg.HealthInterval, healthTimeout, backend.CheckAvailability) })
 	workers.Go(func() { delivery.New(db, backend.NetworkPolicy).Run(jobs) })
+	workers.Go(func() { runIncomingDCRCleanup(jobs, db.CleanupIncomingDCRClients) })
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 	log.Print("mcp-bridge: server ready")
@@ -230,7 +231,7 @@ func newHTTPHandlerWithCIMD(origin string, backend gateway.CoreBackend, refresh 
 		switch {
 		case gateway.IsIncomingOAuthEndpoint(r.URL.Path):
 			gatewayHandler.ServeHTTP(w, r)
-		case browserOAuthPath(r.URL.Path) || r.URL.Path == gateway.UpstreamOAuthCallbackPath:
+		case browserOAuthPath(r.URL.Path) || r.URL.Path == gateway.UpstreamOAuthCallbackPath || r.URL.Path == web.IncomingDCRAdminPath:
 			cabinet.ServeHTTP(w, r)
 		default:
 			mux.ServeHTTP(w, r)
@@ -240,7 +241,8 @@ func newHTTPHandlerWithCIMD(origin string, backend gateway.CoreBackend, refresh 
 
 func aliasedBridgeOAuthPath(u *url.URL) bool {
 	return aliasedOAuthPath(u, func(path string) bool {
-		return gateway.IsIncomingOAuthEndpoint(path) || browserOAuthPath(path) || path == gateway.UpstreamOAuthCallbackPath
+		return gateway.IsIncomingOAuthEndpoint(path) || browserOAuthPath(path) || path == gateway.UpstreamOAuthCallbackPath ||
+			path == web.IncomingDCRAdminPath
 	})
 }
 

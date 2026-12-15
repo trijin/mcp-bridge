@@ -1,0 +1,52 @@
+{{define "content"}}
+{{$data := .Data}}
+{{$registry := $data.Registry}}
+<p><a href="/admin">← Управление</a></p>
+<section class="panel">
+  <h2>Публичная регистрация DCR</h2>
+  <p>Текущий issuer <code>{{$data.Origin}}</code></p>
+  {{if $registry.Enabled}}
+  <p>Режим включён в базе.</p>
+  <form method="post" action="/admin/dcr" class="stack form-width">
+    {{template "csrf" .}}
+    <label><input type="checkbox" name="confirm" value="yes" required> Подтверждаю отзыв всех регистраций текущего issuer и выпущенных по ним OAuth-доступов.</label>
+    <button type="submit" name="action" value="disable">Выключить и отозвать регистрации</button>
+  </form>
+  {{else}}
+  <p>Режим выключен в базе.</p>
+  {{if $registry.CanEnable}}
+  <form method="post" action="/admin/dcr" class="stack form-width">
+    {{template "csrf" .}}
+    <label><input type="checkbox" name="confirm" value="yes" required> Разрешаю любому клиенту зарегистрировать приложение. Для доступа к MCP клиенту потребуется отдельное согласие владельца аккаунта.</label>
+    <button type="submit" name="action" value="enable">Включить регистрацию</button>
+  </form>
+  {{end}}
+  {{end}}
+  {{if not $registry.CanEnable}}<p>Публичная регистрация недоступна, пока ID статического OAuth-клиента занимает формат DCR.</p>{{end}}
+</section>
+<section class="panel section-actions">
+  <h2>Реестр DCR</h2>
+  <p>Всего регистраций {{$registry.Total}} из {{$registry.TotalLimit}}. Без обмена кода {{$registry.Unused}} из {{$registry.UnusedLimit}}.</p>
+  {{range $registry.Issuers}}
+  <h3>{{if eq .Origin $data.Origin}}Текущий issuer{{else}}Прежний issuer{{end}} <code>{{.Origin}}</code></h3>
+  {{if .Clients}}
+  <div class="table-scroll"><table>
+    <thead><tr><th>Клиент</th><th>URI перенаправления</th><th>Зарегистрирован (UTC)</th><th>Обмен кода</th><th>Действие</th></tr></thead>
+    <tbody>{{range .Clients}}
+    <tr>
+      <td>{{.Name}}<br><code>{{.ID}}</code></td>
+      <td>{{range .RedirectURIs}}<div><code>{{.}}</code></div>{{end}}</td>
+      <td>{{.IssuedAt.Format "2006-01-02 15:04:05"}}</td>
+      <td>{{if .UsedAt.IsZero}}Ещё не выполнен{{else}}Выполнен{{end}}</td>
+      <td><form method="post" action="/admin/dcr">
+        {{template "csrf" $}}
+        <input type="hidden" name="client_id" value="{{.ID}}">
+        <button type="submit" name="action" value="revoke">Отозвать</button>
+      </form></td>
+    </tr>
+    {{end}}</tbody>
+  </table></div>
+  {{else}}<p>Регистраций нет.</p>{{end}}
+  {{else}}<p>Реестр пуст.</p>{{end}}
+</section>
+{{end}}

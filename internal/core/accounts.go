@@ -41,6 +41,15 @@ func requireAdmin(ctx context.Context, db executor, id string) error {
 	}
 	return nil
 }
+func lockAdminAccount(ctx context.Context, db executor, id string) error {
+	var owner string
+	err := db.QueryRowContext(ctx, `UPDATE bridge_accounts SET blocked=blocked
+		WHERE id=$1 AND admin=TRUE AND blocked=FALSE RETURNING id`, id).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDenied
+	}
+	return err
+}
 func settings(ctx context.Context, db executor) (Settings, error) {
 	s := Settings{Registration: "closed", PrivateMode: "deny"}
 	var raw string

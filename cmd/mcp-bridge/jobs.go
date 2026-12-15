@@ -16,10 +16,37 @@ const (
 	defaultHealthInterval = time.Minute
 	dispatchTick          = 5 * time.Second
 	// The gateway's shorter deadlines leave time to persist a result.
-	catalogTimeout = 65 * time.Second
-	healthTimeout  = 30 * time.Second
-	checkParallel  = 4
+	catalogTimeout             = 65 * time.Second
+	healthTimeout              = 30 * time.Second
+	checkParallel              = 4
+	incomingDCRCleanupInterval = time.Hour
+	incomingDCRCleanupTimeout  = 5 * time.Second
 )
+
+func runIncomingDCRCleanup(ctx context.Context, cleanup func(context.Context) error) {
+	ticker := time.NewTicker(incomingDCRCleanupInterval)
+	defer ticker.Stop()
+	runIncomingDCRCleanupTicks(ctx, ticker.C, cleanup)
+}
+
+func runIncomingDCRCleanupTicks(ctx context.Context, ticks <-chan time.Time, cleanup func(context.Context) error) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-ticks:
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			call, cancel := context.WithTimeout(ctx, incomingDCRCleanupTimeout)
+			err := cleanup(call)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				log.Print("mcp-bridge: failed to clean up expired DCR registrations")
+			}
+		}
+	}
+}
 
 type targetCheck func(context.Context, string, string) error
 
