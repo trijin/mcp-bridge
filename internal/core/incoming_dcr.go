@@ -1,0 +1,399 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	IncomingDCRBodyLimit = 32 * 1024
+	incomingDCRMaxDepth  = 16
+	incomingDCRMaxTotal  = 1024
+	incomingDCRMaxUnused = 256
+	incomingDCRUnusedTTL = 24 * time.Hour
+	incomingDCRPrefix    = "dcr_"
+)
+
+var (
+	ErrDCRInvalidClientMetadata = errors.New("invalid_client_metadata")
+	ErrDCRInvalidRedirectURI    = errors.New("invalid_redirect_uri")
+	ErrDCRInvalidStatement      = errors.New("invalid_software_statement")
+	ErrDCRDisabled              = errors.New("incoming DCR disabled")
+	ErrDCRStaticIDConflict      = errors.New("static OAuth client ID uses the DCR format")
+	ErrDCRCapacity              = errors.New("incoming DCR registry full")
+)
+
+type incomingDCRMetadata struct {
+	name         string
+	redirectURIs []string
+	refresh      bool
+}
+
+// IncomingDCRClient describes a public client registered at one issuer.
+type IncomingDCRClient struct {
+	ID, Issuer, Name string
+	RedirectURIs     []string
+	Refresh          bool
+	IssuedAt, UsedAt time.Time
+}
+
+func (c IncomingDCRClient) AllowsRedirect(redirect string) bool {
+	return slices.Contains(c.RedirectURIs, redirect)
+}
+
+// IsIncomingDCRClientID reports whether the ID has the exact generated format.
+func IsIncomingDCRClientID(id string) bool {
+	value, ok := strings.CutPrefix(id, incomingDCRPrefix)
+	return ok && oauthNonceValid(value)
+}
+
+func parseIncomingDCRMetadata(body []byte, issuer string) (incomingDCRMetadata, error) {
+	var metadata incomingDCRMetadata
+	if len(body) > IncomingDCRBodyLimit || !utf8.Valid(body) {
+		return metadata, ErrDCRInvalidClientMetadata
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := scanIncomingDCRJSON(decoder, 1, '{'); err != nil {
+		return metadata, ErrDCRInvalidClientMetadata
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return metadata, ErrDCRInvalidClientMetadata
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return metadata, ErrDCRInvalidClientMetadata
+	}
+	if _, present := fields["software_statement"]; present {
+		return metadata, ErrDCRInvalidStatement
+	}
+	if err := json.Unmarshal(fields["redirect_uris"], &metadata.redirectURIs); err != nil ||
+		len(metadata.redirectURIs) < 1 || len(metadata.redirectURIs) > 8 {
+		return metadata, ErrDCRInvalidRedirectURI
+	}
+	for i, redirect := range metadata.redirectURIs {
+		if !validIncomingDCRRedirect(redirect, issuer) || slices.Contains(metadata.redirectURIs[:i], redirect) {
+			return metadata, ErrDCRInvalidRedirectURI
+		}
+	}
+	var method string
+	if err := json.Unmarshal(fields["token_endpoint_auth_method"], &method); err != nil || method != "none" {
+		return metadata, ErrDCRInvalidClientMetadata
+	}
+	if raw, present := fields["grant_types"]; present {
+		var grants []string
+		if err := json.Unmarshal(raw, &grants); err != nil || !slices.Contains(grants, "authorization_code") ||
+			(len(grants) != 1 && (len(grants) != 2 || !slices.Contains(grants, "refresh_token"))) {
+			return metadata, ErrDCRInvalidClientMetadata
+		}
+		metadata.refresh = len(grants) == 2
+	}
+	if raw, present := fields["response_types"]; present {
+		var responses []string
+		if err := json.Unmarshal(raw, &responses); err != nil || !slices.Equal(responses, []string{"code"}) {
+			return metadata, ErrDCRInvalidClientMetadata
+		}
+	}
+	metadata.name = "OAuth-клиент"
+	if raw, present := fields["client_name"]; present {
+		var name string
+		if err := json.Unmarshal(raw, &name); err != nil || len(name) > 256 || utf8.RuneCountInString(name) > 128 ||
+			strings.TrimSpace(name) == "" || strings.ContainsFunc(name, func(r rune) bool {
+			return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+		}) {
+			return metadata, ErrDCRInvalidClientMetadata
+		}
+		metadata.name = name
+	}
+	if raw, present := fields["scope"]; present {
+		var scope string
+		if err := json.Unmarshal(raw, &scope); err != nil || !validIncomingDCRScope(scope, metadata.refresh) {
+			return metadata, ErrDCRInvalidClientMetadata
+		}
+	}
+	return metadata, nil
+}
+
+func validIncomingDCRScope(scope string, refresh bool) bool {
+	if refresh {
+		return scope == "mcp offline_access" || scope == "offline_access mcp"
+	}
+	return scope == "mcp"
+}
+
+// scanIncomingDCRJSON rejects duplicate decoded keys, including in ignored
+// extensions. The top-level object counts towards the container depth limit.
+func scanIncomingDCRJSON(decoder *json.Decoder, depth int, root json.Delim) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if root != 0 && token != root {
+		return ErrDCRInvalidClientMetadata
+	}
+	open, container := token.(json.Delim)
+	if !container {
+		return nil
+	}
+	if depth > incomingDCRMaxDepth {
+		return ErrDCRInvalidClientMetadata
+	}
+	var keys map[string]struct{}
+	if open == '{' {
+		keys = make(map[string]struct{})
+	}
+	for decoder.More() {
+		if keys != nil {
+			key, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			name, ok := key.(string)
+			if _, duplicate := keys[name]; !ok || duplicate {
+				return ErrDCRInvalidClientMetadata
+			}
+			keys[name] = struct{}{}
+		}
+		if err := scanIncomingDCRJSON(decoder, depth+1, 0); err != nil {
+			return err
+		}
+	}
+	_, err = decoder.Token()
+	return err
+}
+
+func validIncomingDCRRedirect(redirect, issuer string) bool {
+	if !ValidIncomingOAuthRedirect(redirect) {
+		return false
+	}
+	u, _, _ := parseIncomingOAuthURL(redirect)
+	issuerURL, _, ok := parseIncomingOAuthURL(issuer)
+	if !ok {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	issuerHost := strings.TrimSuffix(strings.ToLower(issuerURL.Hostname()), ".")
+	if host == issuerHost {
+		return false
+	}
+	if u.Scheme == "http" {
+		return u.Port() != "" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")
+	}
+	if _, err := netip.ParseAddr(host); err == nil || host == "localhost" || strings.HasSuffix(host, ".localhost") || len(host) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' || strings.Contains(label, "_") {
+			return false
+		}
+	}
+	return true
+}
+
+// The startup transaction already holds the bridge_config schema row acquired
+// by prepareAutoCIMDSchema. Registry operations only take the DCR lock.
+func prepareIncomingDCRSchema(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS bridge_incoming_dcr_control (id INTEGER PRIMARY KEY CHECK(id=1))"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO bridge_incoming_dcr_control(id) VALUES (1) ON CONFLICT(id) DO NOTHING"); err != nil {
+		return err
+	}
+	// Use the runtime lock order. PostgreSQL takes a table lock even for
+	// CREATE INDEX IF NOT EXISTS, so acquire control before registry DDL.
+	if err := lockIncomingDCR(ctx, tx); err != nil {
+		return err
+	}
+	for _, query := range []string{
+		"CREATE TABLE IF NOT EXISTS bridge_incoming_dcr_issuers (issuer TEXT PRIMARY KEY)",
+		"CREATE TABLE IF NOT EXISTS bridge_incoming_dcr_clients (client_id TEXT PRIMARY KEY, issuer TEXT NOT NULL REFERENCES bridge_incoming_dcr_issuers(issuer) ON DELETE CASCADE, client_name TEXT NOT NULL, redirects TEXT NOT NULL, refresh BOOLEAN NOT NULL, issued_at BIGINT NOT NULL, used_at BIGINT)",
+		"CREATE INDEX IF NOT EXISTS bridge_incoming_dcr_issuer ON bridge_incoming_dcr_clients(issuer)",
+		"CREATE INDEX IF NOT EXISTS bridge_incoming_dcr_unused ON bridge_incoming_dcr_clients(issued_at) WHERE used_at IS NULL",
+	} {
+		if _, err := tx.ExecContext(ctx, query); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Acquire after the account and OAuth artifact locks when called from the token
+// transaction. Configuration and registry writes never take those locks.
+func lockIncomingDCR(ctx context.Context, tx *sql.Tx) error {
+	var id int
+	return tx.QueryRowContext(ctx, "UPDATE bridge_incoming_dcr_control SET id=id WHERE id=1 RETURNING id").Scan(&id)
+}
+
+func (o *IncomingOAuth) dcrStaticIDConflict() bool {
+	for id := range o.clients {
+		if IsIncomingDCRClientID(id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *IncomingOAuth) dcrEnabled(ctx context.Context, db executor) (bool, error) {
+	var enabled bool
+	err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM bridge_incoming_dcr_issuers WHERE issuer=$1)", o.origin).Scan(&enabled)
+	return enabled, err
+}
+
+func (o *IncomingOAuth) IncomingDCREnabled(ctx context.Context) (bool, error) {
+	if o.dcrStaticIDConflict() {
+		return false, ErrDCRStaticIDConflict
+	}
+	return o.dcrEnabled(ctx, o.core.db)
+}
+
+// SetIncomingDCREnabled is for trusted application control. The caller must
+// authorize an operator before exposing it through an administrative surface.
+func (o *IncomingOAuth) SetIncomingDCREnabled(ctx context.Context, enabled bool) error {
+	if enabled && o.dcrStaticIDConflict() {
+		return ErrDCRStaticIDConflict
+	}
+	return o.core.write(ctx, func(tx *sql.Tx) error {
+		if err := lockIncomingDCR(ctx, tx); err != nil {
+			return err
+		}
+		if enabled {
+			_, err := tx.ExecContext(ctx, "INSERT INTO bridge_incoming_dcr_issuers(issuer) VALUES ($1) ON CONFLICT(issuer) DO NOTHING", o.origin)
+			return err
+		}
+		// Deleting the enabled issuer cascades to its registrations atomically.
+		_, err := tx.ExecContext(ctx, "DELETE FROM bridge_incoming_dcr_issuers WHERE issuer=$1", o.origin)
+		return err
+	})
+}
+
+func (o *IncomingOAuth) RegisterIncomingDCRClient(ctx context.Context, body []byte) (IncomingDCRClient, error) {
+	return o.registerIncomingDCRClient(ctx, body, time.Now)
+}
+
+func (o *IncomingOAuth) registerIncomingDCRClient(ctx context.Context, body []byte, now func() time.Time) (IncomingDCRClient, error) {
+	if o.dcrStaticIDConflict() {
+		return IncomingDCRClient{}, ErrDCRStaticIDConflict
+	}
+	metadata, err := parseIncomingDCRMetadata(body, o.origin)
+	if err != nil {
+		return IncomingDCRClient{}, err
+	}
+	redirects, err := json.Marshal(metadata.redirectURIs)
+	if err != nil {
+		return IncomingDCRClient{}, err
+	}
+	var client IncomingDCRClient
+	var atCapacity bool
+	err = o.core.write(ctx, func(tx *sql.Tx) error {
+		if err := lockIncomingDCR(ctx, tx); err != nil {
+			return err
+		}
+		enabled, err := o.dcrEnabled(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if !enabled {
+			return ErrDCRDisabled
+		}
+		issued := now().UTC().Truncate(time.Second)
+		if err := cleanupIncomingDCRClients(ctx, tx, issued); err != nil {
+			return err
+		}
+		var total, unused int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*), COUNT(*) FILTER (WHERE used_at IS NULL) FROM bridge_incoming_dcr_clients").Scan(&total, &unused); err != nil {
+			return err
+		}
+		if total >= incomingDCRMaxTotal || unused >= incomingDCRMaxUnused {
+			atCapacity = true
+			return nil
+		}
+		client = IncomingDCRClient{
+			ID: incomingDCRPrefix + random(), Issuer: o.origin, Name: metadata.name,
+			RedirectURIs: metadata.redirectURIs, Refresh: metadata.refresh, IssuedAt: issued,
+		}
+		_, err = tx.ExecContext(ctx, "INSERT INTO bridge_incoming_dcr_clients(client_id,issuer,client_name,redirects,refresh,issued_at) VALUES ($1,$2,$3,$4,$5,$6)",
+			client.ID, client.Issuer, client.Name, string(redirects), client.Refresh, issued.Unix())
+		return err
+	})
+	if err != nil {
+		return IncomingDCRClient{}, err
+	}
+	if atCapacity {
+		return IncomingDCRClient{}, ErrDCRCapacity
+	}
+	return client, nil
+}
+
+// activeIncomingDCRClient reads the mode and client in one statement. Mutating
+// OAuth transactions must take lockIncomingDCR and sample the time before
+// checking the binding. Unlocked readers see a single committed snapshot.
+func (o *IncomingOAuth) activeIncomingDCRClient(ctx context.Context, db executor, id string, now time.Time) (IncomingDCRClient, error) {
+	if !IsIncomingDCRClientID(id) || o.dcrStaticIDConflict() {
+		return IncomingDCRClient{}, ErrNotFound
+	}
+	var client IncomingDCRClient
+	var issued int64
+	var used sql.NullInt64
+	var redirects string
+	err := db.QueryRowContext(ctx, `
+		SELECT c.client_name, c.redirects, c.refresh, c.issued_at, c.used_at
+		FROM bridge_incoming_dcr_clients c JOIN bridge_incoming_dcr_issuers i ON i.issuer=c.issuer
+		WHERE c.client_id=$1 AND c.issuer=$2 AND (c.used_at IS NOT NULL OR c.issued_at>$3)`,
+		id, o.origin, now.Add(-incomingDCRUnusedTTL).Unix()).Scan(&client.Name, &redirects, &client.Refresh, &issued, &used)
+	if err != nil {
+		return IncomingDCRClient{}, missing(err)
+	}
+	if err := json.Unmarshal([]byte(redirects), &client.RedirectURIs); err != nil {
+		return IncomingDCRClient{}, err
+	}
+	client.ID, client.Issuer = id, o.origin
+	client.IssuedAt = time.Unix(issued, 0).UTC()
+	if used.Valid {
+		client.UsedAt = time.Unix(used.Int64, 0).UTC()
+	}
+	return client, nil
+}
+
+// RevokeIncomingDCRClient removes a registration from any issuer. The caller
+// must authorize an operator before invoking this registry-wide operation.
+func (s *Core) RevokeIncomingDCRClient(ctx context.Context, id string) error {
+	if !IsIncomingDCRClientID(id) {
+		return ErrNotFound
+	}
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if err := lockIncomingDCR(ctx, tx); err != nil {
+			return err
+		}
+		var deleted string
+		err := tx.QueryRowContext(ctx, "DELETE FROM bridge_incoming_dcr_clients WHERE client_id=$1 RETURNING client_id", id).Scan(&deleted)
+		return missing(err)
+	})
+}
+
+func (s *Core) CleanupIncomingDCRClients(ctx context.Context) error {
+	return s.cleanupIncomingDCRClients(ctx, time.Now)
+}
+
+func (s *Core) cleanupIncomingDCRClients(ctx context.Context, now func() time.Time) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if err := lockIncomingDCR(ctx, tx); err != nil {
+			return err
+		}
+		return cleanupIncomingDCRClients(ctx, tx, now())
+	})
+}
+
+func cleanupIncomingDCRClients(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	_, err := tx.ExecContext(ctx, "DELETE FROM bridge_incoming_dcr_clients WHERE used_at IS NULL AND issued_at<=$1", now.Add(-incomingDCRUnusedTTL).Unix())
+	return err
+}

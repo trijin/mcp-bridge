@@ -194,7 +194,12 @@ func Open(ctx context.Context, cfg Config) (*Core, error) {
 		return nil
 	})
 	if err == nil {
-		err = s.write(ctx, func(tx *sql.Tx) error { return prepareAutoCIMDSchema(ctx, tx) })
+		err = s.write(ctx, func(tx *sql.Tx) error {
+			if err := prepareAutoCIMDSchema(ctx, tx); err != nil {
+				return err
+			}
+			return prepareIncomingDCRSchema(ctx, tx)
+		})
 	}
 	if err != nil {
 		s.Close()
