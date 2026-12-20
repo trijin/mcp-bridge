@@ -15,11 +15,11 @@ import (
 const (
 	statefulCatalogSessionsTotal      = 256
 	statefulCatalogSessionsPerAccount = 16
-	statefulCatalogUpstreamsPerGET    = 2
+	implicitCatalogUpstreamsPerGET    = 2
 	statefulCatalogPreamble           = ": ok\n\n"
 	statefulCatalogMarker             = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"" + catalogChangedMethod + "\"}\n\n"
-	statefulPromptCatalogMarker       = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"" + promptChangedMethod + "\"}\n\n"
-	statefulResourceCatalogMarker     = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"" + resourceChangedMethod + "\"}\n\n"
+	promptCatalogMarker               = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"" + promptChangedMethod + "\"}\n\n"
+	resourceCatalogMarker             = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"" + resourceChangedMethod + "\"}\n\n"
 )
 
 type statefulCatalogKey struct {
@@ -86,7 +86,7 @@ func (s *statefulCatalogSessions) add(session *mcp.ServerSession, id incomingIde
 	return true
 }
 
-func (h *incomingHandler) statefulCatalogListEligibility(ctx context.Context, id incomingIdentity) bool {
+func (h *incomingHandler) implicitCatalogListEligibility(ctx context.Context, id incomingIdentity) bool {
 	ctx, cancel := context.WithTimeout(ctx, catalogReadTimeout)
 	defer cancel()
 	access, err := h.resolve(ctx, id)
@@ -99,7 +99,7 @@ func (h *incomingHandler) statefulCatalogListEligibility(ctx context.Context, id
 			upstreams++
 		}
 	}
-	return upstreams <= statefulCatalogUpstreamsPerGET
+	return upstreams <= implicitCatalogUpstreamsPerGET
 }
 
 func (s *statefulCatalogSessions) markInitialized(key statefulCatalogKey) {
@@ -180,32 +180,7 @@ func (h *incomingHandler) serveStatefulCatalogGET(w http.ResponseWriter, r *http
 				return
 			case <-entry.initialized:
 			}
-			afterPoll := writer.keepalive
-			if entry.observeLists {
-				var watches polledCatalogWatches
-				for kind := range watches {
-					w := h.newPromptCatalogWatch(ctx, id, polledCatalog(kind))
-					if w == nil {
-						return
-					}
-					watches[kind] = w
-					defer w.close()
-				}
-				var delivered [polledCatalogCount]catalogDelivery
-				senders := polledCatalogSenders{
-					pollPrompts:   func() (bool, error) { return writer.send(statefulPromptCatalogMarker) },
-					pollResources: func() (bool, error) { return writer.send(statefulResourceCatalogMarker) },
-				}
-				afterPoll = func() error {
-					if err := watches.pollStateful(ctx, &delivered, senders); err != nil {
-						return err
-					}
-					return writer.keepalive()
-				}
-			}
-			h.watchCatalog(ctx, id, version, previous, afterPoll, func() (bool, error) {
-				return writer.send(statefulCatalogMarker)
-			})
+			h.watchImplicitCatalogs(ctx, id, version, previous, entry.observeLists, writer)
 		}(initial)
 		return done
 	}
@@ -217,7 +192,40 @@ func (h *incomingHandler) serveStatefulCatalogGET(w http.ResponseWriter, r *http
 	h.stream.ServeHTTP(writer, r.WithContext(ctx))
 }
 
-func (watches polledCatalogWatches) pollStateful(ctx context.Context, delivered *[polledCatalogCount]catalogDelivery, senders polledCatalogSenders) error {
+// The caller owns the observation context. For HTTP+SSE it is separate
+// from the GET context so stopping this loop leaves SDK responses flowing.
+func (h *incomingHandler) watchImplicitCatalogs(ctx context.Context, id incomingIdentity, version string,
+	previous catalogFingerprint, observeLists bool, writer *catalogGETWriter,
+) {
+	afterPoll := writer.keepalive
+	if observeLists {
+		var watches polledCatalogWatches
+		for kind := range watches {
+			w := h.newPromptCatalogWatch(ctx, id, polledCatalog(kind))
+			if w == nil {
+				return
+			}
+			watches[kind] = w
+			defer w.close()
+		}
+		var delivered [polledCatalogCount]catalogDelivery
+		senders := polledCatalogSenders{
+			pollPrompts:   func() (bool, error) { return writer.send(promptCatalogMarker) },
+			pollResources: func() (bool, error) { return writer.send(resourceCatalogMarker) },
+		}
+		afterPoll = func() error {
+			if err := watches.pollImplicit(ctx, &delivered, senders); err != nil {
+				return err
+			}
+			return writer.keepalive()
+		}
+	}
+	h.watchCatalog(ctx, id, version, previous, afterPoll, func() (bool, error) {
+		return writer.send(statefulCatalogMarker)
+	})
+}
+
+func (watches polledCatalogWatches) pollImplicit(ctx context.Context, delivered *[polledCatalogCount]catalogDelivery, senders polledCatalogSenders) error {
 	w := watches[pollPrompts]
 	read, cancel := context.WithTimeout(ctx, catalogReadTimeout)
 	keys, err := w.source.projection(read, w.id)
@@ -225,7 +233,7 @@ func (watches polledCatalogWatches) pollStateful(ctx context.Context, delivered 
 	if err != nil {
 		return err
 	}
-	if len(keys) > statefulCatalogUpstreamsPerGET {
+	if len(keys) > implicitCatalogUpstreamsPerGET {
 		w.poller.mu.Lock()
 		watches.releaseLocked()
 		w.poller.mu.Unlock()
@@ -235,14 +243,14 @@ func (watches polledCatalogWatches) pollStateful(ctx context.Context, delivered 
 	for kind, watch := range watches {
 		projections[kind] = watch.keysForKind(keys)
 	}
-	if err := watches.retainStateful(projections); err != nil {
+	if err := watches.retainImplicit(projections); err != nil {
 		if errors.Is(err, errPromptPollUnavailable) || errors.Is(err, errPromptPollRebinding) {
 			return ctx.Err()
 		}
 		return err
 	}
 	for kind, watch := range watches {
-		candidate, complete, err := watch.readCandidate(projections[kind], statefulCatalogEnvelopes)
+		candidate, complete, err := watch.readCandidate(projections[kind], implicitCatalogEnvelopes)
 		err = watch.sendCandidate(ctx, candidate, complete, err, &delivered[kind], senders[kind])
 		if err != nil && !errors.Is(err, errFeatureListLimit) {
 			return err
@@ -251,7 +259,7 @@ func (watches polledCatalogWatches) pollStateful(ctx context.Context, delivered 
 	return nil
 }
 
-func (watches polledCatalogWatches) retainStateful(projections [polledCatalogCount][]promptPollKey) error {
+func (watches polledCatalogWatches) retainImplicit(projections [polledCatalogCount][]promptPollKey) error {
 	p := watches[pollPrompts].poller
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -14,29 +14,41 @@ type legacyCatalogKey struct{}
 // The SDK's server factory receives the GET request. Keeping this state there
 // gives the resulting server and writer the same lifetime as that request.
 type legacyCatalogObservation struct {
-	mu          sync.Mutex
-	admitted    bool
-	negotiated  bool
-	initialized bool
-	version     string
-	ready       chan struct{}
+	mu           sync.Mutex
+	admitted     bool
+	negotiated   bool
+	initialized  bool
+	version      string
+	observeLists bool
+	ready        chan struct{}
 }
 
-func (o *legacyCatalogObservation) negotiate(version string) bool {
+func supportsLegacyCatalog(version string) bool {
+	return version == incomingLegacyCompletionVersion || version == incomingStatefulCompletionVersion
+}
+
+func (o *legacyCatalogObservation) canAnnounce(version string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.admitted && !o.negotiated && supportsLegacyCatalog(version)
+}
+
+func (o *legacyCatalogObservation) negotiate(version string, observeLists bool) (tools, lists bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if !o.admitted || o.negotiated {
-		return false
+		return false, false
 	}
 	o.negotiated = true
-	if version != incomingLegacyCompletionVersion && version != incomingStatefulCompletionVersion {
+	if !supportsLegacyCatalog(version) {
 		version = ""
 	}
 	o.version = version
+	o.observeLists = version != "" && observeLists
 	if version == "" || o.initialized {
 		close(o.ready)
 	}
-	return version != ""
+	return version != "", o.observeLists
 }
 
 func (o *legacyCatalogObservation) markInitialized() {
@@ -59,14 +71,14 @@ func (o *legacyCatalogObservation) setAdmitted(admitted bool) {
 // If the deadline wins against completion, disable admission atomically
 // with negotiation. A peer already promised notifications gets a closed
 // GET and can reconnect; an unadvertised SDK session can keep operating.
-func (o *legacyCatalogObservation) openingResult() (version string, advertisedIncomplete bool) {
+func (o *legacyCatalogObservation) openingResult() (version string, observeLists, advertisedIncomplete bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.initialized && o.negotiated {
-		return o.version, false
+		return o.version, o.observeLists, false
 	}
 	o.admitted = false
-	return "", o.version != ""
+	return "", false, o.version != ""
 }
 
 func (h *incomingHandler) serveLegacyCatalogGET(handler http.Handler, w http.ResponseWriter, r *http.Request, id incomingIdentity, access Access) {
@@ -100,7 +112,7 @@ func (h *incomingHandler) serveLegacyCatalogGET(handler http.Handler, w http.Res
 			case <-observation.ready:
 				opening.Stop()
 			}
-			version, advertisedIncomplete := observation.openingResult()
+			version, observeLists, advertisedIncomplete := observation.openingResult()
 			if advertisedIncomplete && watch.Err() == nil && h.catalogs.lifetime.Err() == nil {
 				cancel()
 			}
@@ -115,9 +127,7 @@ func (h *incomingHandler) serveLegacyCatalogGET(handler http.Handler, w http.Res
 			if err != nil {
 				return
 			}
-			h.watchCatalog(watch, id, version, previous, writer.keepalive, func() (bool, error) {
-				return writer.send(statefulCatalogMarker)
-			})
+			h.watchImplicitCatalogs(watch, id, version, previous, observeLists, writer)
 		}()
 		return done
 	}

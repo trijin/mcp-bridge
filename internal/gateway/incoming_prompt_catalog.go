@@ -56,7 +56,8 @@ func (c *promptCatalogSubscriptions) stop() *promptPoller {
 
 var (
 	statelessCatalogEnvelopes = catalogListEnvelopeSizes(incomingStatelessVersion)
-	statefulCatalogEnvelopes  = catalogListEnvelopeSizes(incomingStatefulCompletionVersion)
+	// Both implicit HTTP versions use the pre-2026 list result shape.
+	implicitCatalogEnvelopes = catalogListEnvelopeSizes(incomingStatefulCompletionVersion)
 )
 
 type catalogListEnvelopes struct {

@@ -317,14 +317,18 @@ func (h *incomingHandler) server(id incomingIdentity, modern *modernToolForm, va
 					init.Capabilities.Resources.ListChanged = false
 					if completion == statefulCompletion && version == incomingStatefulCompletionVersion {
 						session := req.GetSession().(*mcp.ServerSession)
-						observeLists := h.statefulCatalogListEligibility(ctx, id)
+						observeLists := h.implicitCatalogListEligibility(ctx, id)
 						admitted := h.catalogSessions.add(session, id, observeLists)
 						init.Capabilities.Tools.ListChanged = admitted
 						init.Capabilities.Prompts.ListChanged = admitted && observeLists
 						init.Capabilities.Resources.ListChanged = admitted && observeLists
 					}
 					if legacyCatalog != nil {
-						init.Capabilities.Tools.ListChanged = legacyCatalog.negotiate(version)
+						observeLists := legacyCatalog.canAnnounce(version) && h.implicitCatalogListEligibility(ctx, id)
+						tools, lists := legacyCatalog.negotiate(version, observeLists)
+						init.Capabilities.Tools.ListChanged = tools
+						init.Capabilities.Prompts.ListChanged = lists
+						init.Capabilities.Resources.ListChanged = lists
 					}
 					if completion != statelessCompletion && version == incomingStatefulCompletionVersion {
 						init.Capabilities.Completions = &mcp.CompletionCapabilities{}

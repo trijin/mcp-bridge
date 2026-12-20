@@ -65,13 +65,23 @@ func (s legacyCatalogTestStream) post(body string) {
 
 func (s legacyCatalogTestStream) initialize(offer, want string, capability bool) {
 	s.t.Helper()
+	s.initializeCapabilities(offer, want, capability, capability)
+}
+
+func (s legacyCatalogTestStream) initializeCapabilities(offer, want string, tools, lists bool) {
+	s.t.Helper()
 	s.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":%q,"capabilities":{},"clientInfo":{"name":"wire","version":"1"}}}`, offer))
 	frame := s.data()
 	result := exactFeatureObject(frame.Result)
-	tools := exactFeatureObject(exactFeatureObject(result["capabilities"])["tools"])
-	if string(frame.ID) != "1" || result.string("protocolVersion") != want || (string(tools["listChanged"]) == "true") != capability {
+	if string(frame.ID) != "1" || result.string("protocolVersion") != want || !legacyCatalogCapabilities(exactFeatureObject(result["capabilities"]), tools, lists) {
 		s.t.Fatalf("unexpected initialize result negotiated/capability: %s", frame.Result)
 	}
+}
+
+func legacyCatalogCapabilities(caps featureFields, tools, lists bool) bool {
+	has := func(kind, name string) bool { return string(exactFeatureObject(caps[kind])[name]) == "true" }
+	return has("tools", "listChanged") == tools && has("prompts", "listChanged") == lists &&
+		has("resources", "listChanged") == lists && !has("resources", "subscribe")
 }
 
 func (s legacyCatalogTestStream) rpc(id, method string) catalogTestFrame {
@@ -146,6 +156,7 @@ func TestIncomingCatalogLegacyWire(t *testing.T) {
 			f.setCatalog(catalogTestToolB)
 			close(unblock)
 			statefulCatalogTestEvent(stream.catalogTestStream)
+			statefulCatalogTestInitialLists(stream.catalogTestStream)
 			stream.quiet()
 			oldEndpoint := stream.endpoint
 			stream.res.Body.Close()
@@ -162,6 +173,7 @@ func TestIncomingCatalogLegacyWire(t *testing.T) {
 			}
 			reopened.initialize(version, version, true)
 			reopened.post(initializedCatalogSession)
+			statefulCatalogTestInitialLists(reopened.catalogTestStream)
 			reopened.quiet()
 			response, _ := incomingHTTP(t, oldEndpoint, "owner", "", "", `{"jsonrpc":"2.0","id":4,"method":"ping"}`, nil)
 			if response.StatusCode != 404 {
@@ -227,6 +239,7 @@ func TestIncomingCatalogLegacyNegotiationAndAdmission(t *testing.T) {
 	fallback := openLegacyCatalogStream(t, endpoint, "owner")
 	fallback.initialize(incomingStatelessVersion, incomingStatefulCompletionVersion, true)
 	fallback.post(initializedCatalogSession)
+	statefulCatalogTestInitialLists(fallback.catalogTestStream)
 	if frame := fallback.rpc("2", "tools/list"); strings.Contains(string(frame.Result), "resultType") {
 		t.Fatalf("tools/list used the proposed version instead of negotiated version: %s", frame.Result)
 	}
@@ -296,9 +309,10 @@ func TestIncomingCatalogLegacyQueuedInitialization(t *testing.T) {
 	close(resume)
 	frame := stream.data()
 	caps := exactFeatureObject(exactFeatureObject(frame.Result)["capabilities"])
-	if string(frame.ID) != "1" || string(exactFeatureObject(caps["tools"])["listChanged"]) != "true" {
+	if string(frame.ID) != "1" || !legacyCatalogCapabilities(caps, true, true) {
 		t.Fatalf("queued initialize lost catalog admission: %s", frame.Result)
 	}
+	statefulCatalogTestInitialLists(stream.catalogTestStream)
 	stream.quiet()
 	stream.post(initialize)
 	if duplicate := stream.data(); string(duplicate.ID) != "1" || len(duplicate.Error) == 0 {
@@ -391,6 +405,7 @@ func TestIncomingCatalogLegacyShutdownDrain(t *testing.T) {
 	stream := openLegacyCatalogStream(t, server.URL+"/mcp", "owner")
 	stream.initialize(incomingLegacyCompletionVersion, incomingLegacyCompletionVersion, true)
 	stream.post(initializedCatalogSession)
+	statefulCatalogTestInitialLists(stream.catalogTestStream)
 	stream.quiet()
 	f.enter.Store(true)
 	stream.post(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
@@ -444,6 +459,8 @@ func TestIncomingCatalogLegacyRevocationPreservesForwardedCalls(t *testing.T) {
 	}()
 	var calls atomic.Int32
 	source := twoToolsServer()
+	source.AddPrompt(&mcp.Prompt{Name: "prompt"}, nil)
+	source.AddResource(&mcp.Resource{Name: "resource", URI: "file:///resource"}, nil)
 	source.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if method != "tools/call" {
@@ -475,7 +492,9 @@ func TestIncomingCatalogLegacyRevocationPreservesForwardedCalls(t *testing.T) {
 	if err := backend.Refresh(ctx, owner, upstream.ID); err != nil {
 		t.Fatal(err)
 	}
-	manual := incomingGrant(t, db, owner, "token", false, core.Policy{All: true})
+	manual := incomingGrant(t, db, owner, "token", false, core.Policy{Upstreams: map[string]core.Selection{
+		upstream.ID: {All: true, ResourcesAndPrompts: true},
+	}})
 	handler, shutdown := NewManagedMCPHandler(backend, "")
 	h := handler.(*incomingHandler)
 	h.catalogs.interval = 20 * time.Millisecond
@@ -485,6 +504,7 @@ func TestIncomingCatalogLegacyRevocationPreservesForwardedCalls(t *testing.T) {
 	stream := openLegacyCatalogStream(t, server.URL+"/mcp", manual.Secret)
 	stream.initialize(incomingLegacyCompletionVersion, incomingLegacyCompletionVersion, true)
 	stream.post(initializedCatalogSession)
+	statefulCatalogTestInitialLists(stream.catalogTestStream)
 	stream.quiet()
 	alias := incomingToolAlias(incomingNamespace(upstream.ID), "a")
 	call := func(id int) string {
@@ -509,6 +529,15 @@ func TestIncomingCatalogLegacyRevocationPreservesForwardedCalls(t *testing.T) {
 		defer h.catalogs.mu.Unlock()
 		return h.catalogs.active == 0
 	})
+	h.promptCatalogs.mu.Lock()
+	poller := h.promptCatalogs.poller
+	h.promptCatalogs.mu.Unlock()
+	poller.mu.Lock()
+	leases := poller.leases
+	poller.mu.Unlock()
+	if leases != 0 {
+		t.Fatal("revoked legacy GET retained network polling demand")
+	}
 	response, _ := incomingHTTP(t, stream.endpoint, manual.Secret, "", "", call(4), nil)
 	if response.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("new call after revoke returned %d", response.StatusCode)
@@ -588,6 +617,7 @@ func TestIncomingCatalogLegacyCore(t *testing.T) {
 				stream := openLegacyCatalogStream(t, endpoint, bearer)
 				stream.initialize(version, version, true)
 				stream.post(initializedCatalogSession)
+				statefulCatalogTestInitialLists(stream.catalogTestStream)
 				stream.quiet()
 				return stream
 			}
@@ -638,4 +668,170 @@ func TestIncomingCatalogLegacyCore(t *testing.T) {
 			foreign.rpc("2", "ping")
 		})
 	}
+}
+
+func TestIncomingCatalogLegacyNetworkLists(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		for _, version := range []string{incomingLegacyCompletionVersion, incomingStatefulCompletionVersion} {
+			t.Run(driver+"/"+version, func(t *testing.T) {
+				dsn := filepath.Join(t.TempDir(), "legacy-lists.sqlite")
+				if driver == "postgres" {
+					dsn = catalogTestPostgres(t)
+				}
+				db, err := core.Open(t.Context(), core.Config{Driver: driver, DSN: dsn, Key: make([]byte, 32)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { db.Close() })
+				account, err := db.Register(t.Context(), "owner", "test-password-owner", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				exerciseLegacyNetworkLists(t, db, account.ID, version)
+			})
+		}
+	}
+}
+
+func exerciseLegacyNetworkLists(t *testing.T, db *core.Core, owner, version string) {
+	ctx := t.Context()
+	if err := db.SetSettings(ctx, owner, core.Settings{
+		Registration: "open", PrivateMode: "selected", AllowedCIDRs: []string{"127.0.0.1/32"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	type templateState struct {
+		description string
+		broken      bool
+	}
+	var current atomic.Pointer[templateState]
+	var templateErrors atomic.Int32
+	current.Store(&templateState{description: "first", broken: true})
+	source := mcp.NewServer(implementation, &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{Resources: &mcp.ResourceCapabilities{}, Prompts: &mcp.PromptCapabilities{}},
+	})
+	source.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			switch r := req.(type) {
+			case *mcp.ListResourcesRequest:
+				return &mcp.ListResourcesResult{Resources: []*mcp.Resource{{Name: "resource", URI: "file:///resource"}}}, nil
+			case *mcp.ListResourceTemplatesRequest:
+				state := current.Load()
+				if state.broken && r.Params.Cursor == "next" {
+					templateErrors.Add(1)
+					return nil, errIncomingFeature
+				}
+				result := &mcp.ListResourceTemplatesResult{ResourceTemplates: []*mcp.ResourceTemplate{{
+					Name: "template", URITemplate: "file:///{id}", Description: state.description,
+				}}}
+				if state.broken {
+					result.NextCursor = "next"
+				}
+				return result, nil
+			case *mcp.ListPromptsRequest:
+				return &mcp.ListPromptsResult{Prompts: []*mcp.Prompt{{Name: "prompt"}}}, nil
+			default:
+				return next(ctx, method, req)
+			}
+		}
+	})
+	up := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return source }, &mcp.StreamableHTTPOptions{Stateless: true}))
+	t.Cleanup(up.Close)
+	var upstreams [3]core.Upstream
+	for i := range upstreams {
+		upstreams[i] = featureTestUpstream(t, db, owner, "streamable", up.URL)
+	}
+	policy := func(width int) core.Policy {
+		visible := make(map[string]core.Selection)
+		for _, u := range upstreams[:width] {
+			visible[u.ID] = core.Selection{ResourcesAndPrompts: true}
+		}
+		return core.Policy{Upstreams: visible}
+	}
+	grant := incomingGrant(t, db, owner, "token", false, policy(3))
+	setWidth := func(width int) {
+		t.Helper()
+		grant.Policy = policy(width)
+		if _, err := db.SaveGrant(ctx, owner, grant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handler, shutdown := NewManagedMCPHandler(CoreBackend{DB: db}, "")
+	h := handler.(*incomingHandler)
+	h.catalogs.interval = 25 * time.Millisecond
+	h.promptCatalogs.limits.interval = 50 * time.Millisecond
+	h.promptCatalogs.limits.startSpacing = time.Millisecond
+	server := catalogTestServer(h)
+	t.Cleanup(server.Close)
+	cleanupStatefulCatalogTestHandler(t, shutdown)
+	endpoint := server.URL + "/mcp"
+	cold := func() bool {
+		h.promptCatalogs.mu.Lock()
+		defer h.promptCatalogs.mu.Unlock()
+		return h.promptCatalogs.poller == nil
+	}
+	toolsOnly := openLegacyCatalogStream(t, endpoint, grant.Secret)
+	toolsOnly.initializeCapabilities(version, version, true, false)
+	toolsOnly.post(initializedCatalogSession)
+	toolsOnly.quiet()
+	setWidth(1)
+	toolsOnly.quiet()
+	if !cold() {
+		t.Fatal("tools-only GET started list observation after its scope shrank")
+	}
+	toolsOnly.cancel()
+
+	stream := openLegacyCatalogStream(t, endpoint, grant.Secret)
+	stream.initialize(version, version, true)
+	stream.rpc("2", "ping")
+	if !cold() {
+		t.Fatal("list observation began before initialized")
+	}
+	stream.post(initializedCatalogSession)
+	statefulCatalogTestMethod(stream.catalogTestStream, promptChangedMethod)
+	waitStatefulCatalog(t, func() bool { return templateErrors.Load() > 0 })
+	stream.quiet()
+	current.Store(&templateState{description: "first"})
+	statefulCatalogTestMethod(stream.catalogTestStream, resourceChangedMethod)
+	stream.quiet()
+
+	stream.post(`{"jsonrpc":"2.0","id":3,"method":"ping"}`)
+	current.Store(&templateState{description: "updated"})
+	first, second := stream.data(), stream.data()
+	if first.Method == resourceChangedMethod {
+		first, second = second, first
+	}
+	if string(first.ID) != "3" || len(first.Result) == 0 || len(first.Error) != 0 ||
+		second.Method != resourceChangedMethod || len(second.ID) != 0 || len(second.Params) != 0 {
+		t.Fatalf("GET did not carry its own POST result and one uncorrelated notification: %+v %+v", first, second)
+	}
+	stream.quiet()
+
+	setWidth(3)
+	h.promptCatalogs.mu.Lock()
+	poller := h.promptCatalogs.poller
+	h.promptCatalogs.mu.Unlock()
+	waitStatefulCatalog(t, func() bool {
+		poller.mu.Lock()
+		defer poller.mu.Unlock()
+		return poller.leases == 0
+	})
+	stream.quiet()
+	frame := stream.rpc("4", "resources/templates/list")
+	if strings.Count(string(frame.Result), `"description":"updated"`) != 3 {
+		t.Fatalf("the notification quota truncated an ordinary list: %s", frame.Result)
+	}
+	setWidth(1)
+	stream.quiet()
+	stream.cancel()
+	waitStatefulCatalog(t, func() bool {
+		h.catalogs.mu.Lock()
+		defer h.catalogs.mu.Unlock()
+		return h.catalogs.active == 0
+	})
+	reopened := openLegacyCatalogStream(t, endpoint, grant.Secret)
+	reopened.initialize(version, version, true)
+	reopened.post(initializedCatalogSession)
+	statefulCatalogTestInitialLists(reopened.catalogTestStream)
+	reopened.quiet()
 }
