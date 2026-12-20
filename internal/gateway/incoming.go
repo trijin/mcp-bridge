@@ -291,6 +291,7 @@ func (h *incomingHandler) server(id incomingIdentity, modern *modernToolForm, va
 	if completion == statelessCompletion {
 		capabilities.Tools.ListChanged = true
 		capabilities.Prompts.ListChanged = true
+		capabilities.Resources.ListChanged = true
 	}
 	options := &mcp.ServerOptions{Logger: slog.New(slog.DiscardHandler), Capabilities: capabilities}
 	if completion == statefulCompletion {
@@ -313,6 +314,7 @@ func (h *incomingHandler) server(id incomingIdentity, modern *modernToolForm, va
 					version := init.ProtocolVersion
 					init.Capabilities.Tools.ListChanged = false
 					init.Capabilities.Prompts.ListChanged = false
+					init.Capabilities.Resources.ListChanged = false
 					if completion == statefulCompletion && version == incomingStatefulCompletionVersion {
 						session := req.GetSession().(*mcp.ServerSession)
 						init.Capabilities.Tools.ListChanged = h.catalogSessions.add(session, id)

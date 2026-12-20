@@ -277,7 +277,8 @@ func TestIncomingCatalogSubscriptionWire(t *testing.T) {
 		"Mcp-Protocol-Version": incomingStatelessVersion, "Mcp-Method": "server/discover",
 	})
 	if res.StatusCode != http.StatusOK || !strings.Contains(raw, `"tools":{"listChanged":true}`) ||
-		!strings.Contains(raw, `"prompts":{"listChanged":true}`) || strings.Count(raw, `"listChanged":true`) != 2 {
+		!strings.Contains(raw, `"prompts":{"listChanged":true}`) || !strings.Contains(raw, `"resources":{"listChanged":true}`) ||
+		strings.Count(raw, `"listChanged":true`) != 3 {
 		t.Fatalf("unexpected discover response: %s", raw)
 	}
 
@@ -319,7 +320,7 @@ func TestIncomingCatalogSubscriptionWire(t *testing.T) {
 	if f := overflow.data(); len(f.Error) == 0 || string(f.ID) != "9" {
 		t.Fatalf("limit was not enforced before ACK: %+v", f)
 	}
-	empty := openCatalogTestStream(t, endpoint, "", `10`, `{"resourcesListChanged":true}`)
+	empty := openCatalogTestStream(t, endpoint, "", `10`, `{"resourceSubscriptions":["test:uri"]}`)
 	empty.ack(false)
 	empty.end()
 

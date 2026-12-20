@@ -76,6 +76,10 @@ MCP 2026-07-28 объявляет DCR устаревшим и допускает
 
 Streamable HTTP 2026-07-28 объявляет `prompts.listChanged`. Событие `notifications/prompts/list_changed` идёт в SSE ответа на `subscriptions/listen` после согласования `promptsListChanged`. Рядом можно согласовать уведомления инструментов. Для промптов используются результаты общих проверок живых списков с отдельной проекцией прав каждого потока. [Провод и проверки](tasks/T005d3f3b.md).
 
+## Изменения списков ресурсов
+
+Streamable HTTP 2026-07-28 объявляет `resources.listChanged`. Клиент согласует `resourcesListChanged`; событие `notifications/resources/list_changed` означает, что пора перечитать `resources/list` и `resources/templates/list`. Синтетические проверки Bridge охватывают локальные upstream Streamable HTTP 2026-07-28 и HTTP+SSE 2025-11-25, ручные Bearer-токены, общий и ресурсный фильтры, SQLite и PostgreSQL. URI-подписки и ресурсные события на старых входящих версиях остаются открытыми. [T005d3g3](tasks/T005d3g3.md).
+
 ## Предыдущие проверки
 
 В T005c клиенты и локальные серверы Go MCP SDK 1.8.0 проверяли девять входящих и исходящих сочетаний Streamable HTTP 2026-07-28, Streamable HTTP 2025-11-25 и HTTP+SSE. Фикстуры проверяли прямой запрет вызова скрытого инструмента, изменение прав в активной сессии и адаптацию результатов. T010a проверял путь от первой регистрации до вызова Go-фикстуры в Docker с SQLite и PostgreSQL. До T012a1 проверка Go SDK проходила при отсутствии параметров кэширования, которые требовал Inspector. [T005c](tasks/T005c.md), [T010a](tasks/T010a.md).

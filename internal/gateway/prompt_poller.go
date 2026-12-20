@@ -16,6 +16,7 @@ type polledCatalog uint8
 const (
 	pollPrompts polledCatalog = iota
 	pollResources
+	polledCatalogCount
 )
 
 type promptTarget struct {

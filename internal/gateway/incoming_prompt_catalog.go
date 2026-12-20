@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"hash"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -29,7 +30,7 @@ func newPromptCatalogSubscriptions() promptCatalogSubscriptions {
 	return promptCatalogSubscriptions{limits: defaultPromptPollLimits, admitFor: promptCatalogAdmission, recheck: promptCatalogRecheck}
 }
 
-func (h *incomingHandler) newPromptCatalogWatch(ctx context.Context, id incomingIdentity) *promptCatalogWatch {
+func (h *incomingHandler) newPromptCatalogWatch(ctx context.Context, id incomingIdentity, kind polledCatalog) *promptCatalogWatch {
 	c := &h.promptCatalogs
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -40,7 +41,7 @@ func (h *incomingHandler) newPromptCatalogWatch(ctx context.Context, id incoming
 		c.source = h.newPromptSnapshotSource()
 		c.poller = newPromptPoller(c.limits, c.source.key, c.source.scan)
 	}
-	return &promptCatalogWatch{lifetime: ctx, id: id, source: c.source, poller: c.poller}
+	return &promptCatalogWatch{lifetime: ctx, id: id, source: c.source, poller: c.poller, kind: kind}
 }
 
 func (c *promptCatalogSubscriptions) stop() *promptPoller {
@@ -53,14 +54,22 @@ func (c *promptCatalogSubscriptions) stop() *promptPoller {
 	return poller
 }
 
-var promptListEnvelopeBytes = sync.OnceValues(func() (int, error) {
-	empty, err := incomingFeatureResult(featureFields{"prompts": json.RawMessage("[]")}, incomingStatelessVersion, true)
-	if err != nil {
-		return 0, err
-	}
-	raw, err := json.Marshal(empty)
-	return len(raw), err
-})
+var (
+	promptListEnvelopeBytes   = catalogListEnvelopeBytes("prompts")
+	resourceListEnvelopeBytes = catalogListEnvelopeBytes("resources")
+	templateListEnvelopeBytes = catalogListEnvelopeBytes("resourceTemplates")
+)
+
+func catalogListEnvelopeBytes(field string) func() (int, error) {
+	return sync.OnceValues(func() (int, error) {
+		empty, err := incomingFeatureResult(featureFields{field: json.RawMessage("[]")}, incomingStatelessVersion, true)
+		if err != nil {
+			return 0, err
+		}
+		raw, err := json.Marshal(empty)
+		return len(raw), err
+	})
+}
 
 type promptCatalogRevision struct {
 	key      promptPollKey
@@ -84,6 +93,7 @@ type promptCatalogWatch struct {
 	id       incomingIdentity
 	source   *promptSnapshotSource
 	poller   *promptPoller
+	kind     polledCatalog
 	leases   map[promptPollKey]*promptPollLease
 	limits   map[promptPollKey]promptCatalogLimits
 	await    <-chan struct{}
@@ -97,16 +107,37 @@ func (w *promptCatalogWatch) close() {
 	clear(w.limits)
 }
 
-func (w *promptCatalogWatch) admit(ctx context.Context, interval time.Duration) (promptCatalogCandidate, error) {
+type polledCatalogWatches [polledCatalogCount]*promptCatalogWatch
+type polledCatalogCandidates [polledCatalogCount]promptCatalogCandidate
+type polledCatalogSenders [polledCatalogCount]func() (bool, error)
+
+func (watches polledCatalogWatches) admit(ctx context.Context, interval time.Duration) (polledCatalogCandidates, error) {
 	for {
-		candidate, complete, err := w.inspect(ctx)
-		if err != nil {
-			return promptCatalogCandidate{}, err
+		var candidates polledCatalogCandidates
+		var changes [polledCatalogCount]<-chan struct{}
+		var limitErr error
+		allComplete := true
+		for kind, w := range watches {
+			if w == nil {
+				continue
+			}
+			candidate, complete, err := w.inspect(ctx)
+			if err != nil && !complete {
+				return polledCatalogCandidates{}, err
+			}
+			if err != nil {
+				limitErr = err
+			}
+			candidates[kind], changes[kind] = candidate, w.await
+			allComplete = allComplete && complete
 		}
-		if complete {
-			confirmed, err := w.confirm(ctx, candidate)
-			if err != nil || confirmed {
-				return candidate, err
+		if allComplete {
+			confirmed, err := watches.confirm(ctx, candidates)
+			if err != nil {
+				return candidates, err
+			}
+			if confirmed {
+				return candidates, limitErr
 			}
 			continue
 		}
@@ -114,8 +145,9 @@ func (w *promptCatalogWatch) admit(ctx context.Context, interval time.Duration) 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return promptCatalogCandidate{}, ctx.Err()
-		case <-w.await:
+			return polledCatalogCandidates{}, ctx.Err()
+		case <-changes[pollPrompts]:
+		case <-changes[pollResources]:
 		case <-timer.C:
 		}
 		timer.Stop()
@@ -135,6 +167,9 @@ func (w *promptCatalogWatch) candidate(ctx context.Context) (promptCatalogCandid
 	keys, err := w.source.projection(ctx, w.id)
 	if err != nil {
 		return promptCatalogCandidate{}, false, err
+	}
+	for i := range keys {
+		keys[i].target.catalog = w.kind
 	}
 	if len(keys) > w.poller.limits.accountKeys {
 		w.close()
@@ -168,16 +203,50 @@ func (w *promptCatalogWatch) candidate(ctx context.Context) (promptCatalogCandid
 		w.leases[key] = lease
 	}
 	candidate, complete, err := w.readCandidate(keys)
-	if err == nil && complete {
-		err = w.lifetime.Err()
+	if lifetimeErr := w.lifetime.Err(); complete && lifetimeErr != nil {
+		return promptCatalogCandidate{}, false, lifetimeErr
 	}
-	return candidate, complete && err == nil, err
+	return candidate, complete, err
+}
+
+type catalogListSummary struct {
+	hash                   hash.Hash
+	items, bytes, rawBytes int
+}
+
+func (s *catalogListSummary) add(list featureListSnapshot) {
+	s.rawBytes += list.rawBytes
+	if list.items != 0 {
+		_, _ = s.hash.Write(list.sum[:])
+		s.items += list.items
+		s.bytes += list.bytes
+	}
+}
+
+func (s catalogListSummary) check(envelopeBytes func() (int, error)) error {
+	if s.items > incomingFeatureLimit || s.rawBytes > maxResponseSize {
+		return errFeatureListLimit
+	}
+	if s.items == 0 {
+		return nil
+	}
+	envelope, err := envelopeBytes()
+	if err != nil {
+		return err
+	}
+	if envelope+s.bytes+s.items-1 > maxResponseSize {
+		return errFeatureListLimit
+	}
+	return nil
 }
 
 func (w *promptCatalogWatch) readCandidate(keys []promptPollKey) (promptCatalogCandidate, bool, error) {
 	candidate := promptCatalogCandidate{revisions: make([]promptCatalogRevision, 0, len(keys))}
-	hash := sha256.New()
-	var count, size int
+	first := catalogListSummary{hash: sha256.New()}
+	var templates catalogListSummary
+	if w.kind == pollResources {
+		templates.hash = sha256.New()
+	}
 	w.await = nil
 	for _, key := range keys {
 		state, fresh, changed := w.leases[key].view()
@@ -191,29 +260,36 @@ func (w *promptCatalogWatch) readCandidate(keys []promptPollKey) (promptCatalogC
 			continue
 		}
 		candidate.revisions = append(candidate.revisions, promptCatalogRevision{key: key, revision: state.revision})
-		snapshot := state.snapshot.prompts
-		if snapshot.items != 0 {
-			_, _ = hash.Write(snapshot.sum[:])
-			count += snapshot.items
-			size += snapshot.bytes
+		if w.kind == pollResources {
+			first.add(state.snapshot.resources)
+			templates.add(state.snapshot.templates)
+		} else {
+			// Preserve the existing prompt projection budget.
+			list := state.snapshot.prompts
+			list.rawBytes = 0
+			first.add(list)
 		}
 	}
 	if w.await != nil {
 		return promptCatalogCandidate{}, false, nil
 	}
-	if count > incomingFeatureLimit {
-		return promptCatalogCandidate{}, false, errFeatureListLimit
-	}
-	if count > 0 {
-		envelope, err := promptListEnvelopeBytes()
-		if err != nil {
-			return promptCatalogCandidate{}, false, err
+	if w.kind == pollResources {
+		if err := first.check(resourceListEnvelopeBytes); err != nil {
+			return candidate, true, err
 		}
-		if envelope+size+count-1 > maxResponseSize {
-			return promptCatalogCandidate{}, false, errFeatureListLimit
+		if err := templates.check(templateListEnvelopeBytes); err != nil {
+			return candidate, true, err
 		}
+		var sums [sha256.Size * 2]byte
+		first.hash.Sum(sums[:0])
+		templates.hash.Sum(sums[sha256.Size:sha256.Size])
+		candidate.sum = sha256.Sum256(sums[:])
+	} else {
+		if err := first.check(promptListEnvelopeBytes); err != nil {
+			return candidate, true, err
+		}
+		first.hash.Sum(candidate.sum[:0])
 	}
-	hash.Sum(candidate.sum[:0])
 	return candidate, true, nil
 }
 
@@ -237,26 +313,44 @@ func (w *promptCatalogWatch) limitExceeded(key promptPollKey, state promptPollSt
 // confirm runs again immediately before ACK or notification. A revoked grant,
 // changed projection or superseded result invalidates the candidate.
 func (w *promptCatalogWatch) confirm(ctx context.Context, candidate promptCatalogCandidate) (bool, error) {
+	var watches polledCatalogWatches
+	var candidates polledCatalogCandidates
+	watches[w.kind], candidates[w.kind] = w, candidate
+	return watches.confirm(ctx, candidates)
+}
+
+func (watches polledCatalogWatches) confirm(ctx context.Context, candidates polledCatalogCandidates) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, catalogReadTimeout)
 	defer cancel()
+	w := watches[pollPrompts]
+	if w == nil {
+		w = watches[pollResources]
+	}
 	keys, err := w.source.projection(ctx, w.id)
 	if err != nil {
 		return false, err
 	}
-	if len(keys) != len(candidate.revisions) {
-		return false, nil
-	}
 	w.poller.mu.Lock()
 	defer w.poller.mu.Unlock()
-	for i, key := range keys {
-		expected := candidate.revisions[i]
-		lease := w.leases[key]
-		if key != expected.key || lease == nil {
+	for kind, watch := range watches {
+		if watch == nil {
+			continue
+		}
+		revisions := candidates[kind].revisions
+		if len(keys) != len(revisions) {
 			return false, nil
 		}
-		state, fresh, _ := lease.viewLocked()
-		if !fresh || state.revision != expected.revision {
-			return false, nil
+		for i, key := range keys {
+			key.target.catalog = polledCatalog(kind)
+			expected := revisions[i]
+			lease := watch.leases[key]
+			if key != expected.key || lease == nil {
+				return false, nil
+			}
+			state, fresh, _ := lease.viewLocked()
+			if !fresh || state.revision != expected.revision {
+				return false, nil
+			}
 		}
 	}
 	if err := w.lifetime.Err(); err != nil {
@@ -265,8 +359,13 @@ func (w *promptCatalogWatch) confirm(ctx context.Context, candidate promptCatalo
 	return ctx.Err() == nil, ctx.Err()
 }
 
-func (h *incomingHandler) watchPromptCatalog(ctx context.Context, watch *catalogWatch, keepalive func() error, sendTools, sendPrompts func() (bool, error)) {
-	previous := watch.initial.sum
+func (h *incomingHandler) watchPolledCatalogs(ctx context.Context, id incomingIdentity, watch *catalogWatch,
+	keepalive func() error, sendTools func() (bool, error), sendPolled polledCatalogSenders,
+) {
+	previous := [polledCatalogCount]catalogFingerprint{}
+	for kind, c := range watch.initial {
+		previous[kind] = c.sum
+	}
 	interval := h.catalogs.interval
 	timer := time.NewTimer(interval/2 + rand.N(interval/2))
 	defer timer.Stop()
@@ -277,27 +376,35 @@ func (h *incomingHandler) watchPromptCatalog(ctx context.Context, watch *catalog
 		case <-timer.C:
 		}
 		if sendTools != nil {
-			if err := h.pollToolCatalog(ctx, watch.prompts.id, incomingStatelessVersion, &watch.previous, sendTools); err != nil {
+			if err := h.pollToolCatalog(ctx, id, incomingStatelessVersion, &watch.previous, sendTools); err != nil {
 				return
 			}
 		}
-		candidate, complete, err := watch.prompts.inspect(ctx)
-		if err != nil {
-			return
-		}
-		if complete && candidate.sum != previous {
-			confirmed, err := watch.prompts.confirm(ctx, candidate)
-			if err != nil || ctx.Err() != nil {
+		for kind, send := range sendPolled {
+			if send == nil {
+				continue
+			}
+			w := watch.polled[kind]
+			candidate, complete, err := w.inspect(ctx)
+			if err != nil && !complete {
 				return
 			}
-			if confirmed {
-				sent, err := sendPrompts()
-				if err != nil {
-					return
-				}
-				if sent {
-					previous = candidate.sum
-				}
+			if !complete || err == nil && candidate.sum == previous[kind] {
+				continue
+			}
+			confirmed, confirmErr := w.confirm(ctx, candidate)
+			if confirmErr != nil || ctx.Err() != nil || confirmed && err != nil {
+				return
+			}
+			if !confirmed {
+				continue
+			}
+			sent, err := send()
+			if err != nil {
+				return
+			}
+			if sent {
+				previous[kind] = candidate.sum
 			}
 		}
 		if ctx.Err() != nil || keepalive() != nil {

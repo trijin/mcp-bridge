@@ -18,6 +18,7 @@ import (
 )
 
 const promptCatalogTestFilter = `{"promptsListChanged":true}`
+const resourceCatalogTestFilter = `{"resourcesListChanged":true}`
 
 func TestIncomingPromptCatalogWire(t *testing.T) {
 	for _, driver := range []string{"sqlite", "postgres"} {
@@ -56,16 +57,34 @@ func exerciseIncomingPromptCatalogWire(t *testing.T, db *core.Core, owner, trans
 	}
 	var current atomic.Pointer[pageState]
 	current.Store(&pageState{description: begin})
+	var template atomic.Pointer[pageState]
+	template.Store(&pageState{description: begin})
 	version := incomingStatelessVersion
 	if transport == "sse" {
 		version = incomingStatefulCompletionVersion
 	}
 	source := mcp.NewServer(implementation, &mcp.ServerOptions{
-		Capabilities:              &mcp.ServerCapabilities{Prompts: &mcp.PromptCapabilities{}},
+		Capabilities:              &mcp.ServerCapabilities{Prompts: &mcp.PromptCapabilities{}, Resources: &mcp.ResourceCapabilities{}},
 		SupportedProtocolVersions: []string{version},
 	})
 	source.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			switch method {
+			case resourceFeatureList.method:
+				return &mcp.ListResourcesResult{Resources: []*mcp.Resource{{Name: "resource", URI: "file:///resource"}}}, nil
+			case resourceTemplateFeatureList.method:
+				state := template.Load()
+				if state.partial && req.(*mcp.ListResourceTemplatesRequest).Params.Cursor == "next" {
+					return nil, errIncomingFeature
+				}
+				result := &mcp.ListResourceTemplatesResult{ResourceTemplates: []*mcp.ResourceTemplate{{
+					Name: "template", URITemplate: "file:///{id}", Description: state.description,
+				}}}
+				if state.partial {
+					result.NextCursor = "next"
+				}
+				return result, nil
+			}
 			if method != promptFeatureList.method {
 				return next(ctx, method, req)
 			}
@@ -130,16 +149,26 @@ func exerciseIncomingPromptCatalogWire(t *testing.T, db *core.Core, owner, trans
 	}
 	mixed := openCatalogTestStream(t, endpoint, g.Secret, `"combined"`,
 		`{"toolsListChanged":true,"promptsListChanged":true,"resourcesListChanged":true,"resourceSubscriptions":["test:uri"]}`)
-	mixed.ackFilter(`{"toolsListChanged":true,"promptsListChanged":true}`)
+	mixed.ackFilter(`{"toolsListChanged":true,"promptsListChanged":true,"resourcesListChanged":true}`)
 	prompts := openCatalogTestStream(t, endpoint, g.Secret, `9`, promptCatalogTestFilter)
 	prompts.ackFilter(promptCatalogTestFilter)
-	other := openCatalogTestStream(t, endpoint, hidden.Secret, `"hidden"`, promptCatalogTestFilter)
-	other.ackFilter(promptCatalogTestFilter)
+	other := openCatalogTestStream(t, endpoint, hidden.Secret, `"hidden"`, resourceCatalogTestFilter)
+	other.ackFilter(resourceCatalogTestFilter)
+	foreign, err := db.Register(t.Context(), "foreign-"+transport, "test-password-foreign", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignUp := featureTestUpstream(t, db, foreign.ID, transport, up.URL)
+	foreignGrant := incomingGrant(t, db, foreign.ID, "token", false, core.Policy{Upstreams: map[string]core.Selection{
+		foreignUp.ID: {ResourcesAndPrompts: true},
+	}})
+	resources := openCatalogTestStream(t, endpoint, foreignGrant.Secret, `"resources"`, resourceCatalogTestFilter)
+	resources.ackFilter(resourceCatalogTestFilter)
 	handler.promptCatalogs.mu.Lock()
 	poller := handler.promptCatalogs.poller
 	handler.promptCatalogs.mu.Unlock()
 	poller.mu.Lock()
-	shared := len(poller.entries) == 1 && poller.leases == 2
+	shared := len(poller.entries) == 3 && poller.leases == 4
 	poller.mu.Unlock()
 	if !shared {
 		t.Fatal("visible observers did not share one upstream or hidden observer acquired a lease")
@@ -149,14 +178,16 @@ func exerciseIncomingPromptCatalogWire(t *testing.T, db *core.Core, owner, trans
 	tools.event()
 	prompts.quiet()
 
-	waitState := func(after uint64, failed bool) promptPollState {
+	waitState := func(kind polledCatalog, after uint64, failed bool) promptPollState {
 		t.Helper()
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			poller.mu.Lock()
 			var state promptPollState
-			for _, entry := range poller.entries {
-				state = entry.state
+			for key, entry := range poller.entries {
+				if key.target.owner == owner && key.target.catalog == kind {
+					state = entry.state
+				}
 			}
 			poller.mu.Unlock()
 			if state.revision > after && state.failed == failed {
@@ -164,20 +195,23 @@ func exerciseIncomingPromptCatalogWire(t *testing.T, db *core.Core, owner, trans
 			}
 			time.Sleep(time.Millisecond)
 		}
-		t.Fatal("prompt scan did not publish the expected state")
+		t.Fatal("catalog scan did not publish the expected state", kind)
 		return promptPollState{}
 	}
-	previous := waitState(0, false).revision
+	previous := waitState(pollPrompts, 0, false).revision
 	current.Store(&pageState{description: "partial", partial: true})
-	failed := waitState(previous, true)
+	failed := waitState(pollPrompts, previous, true)
 	mixed.quiet()
 	prompts.quiet()
 	current.Store(&pageState{description: begin})
-	recovered := waitState(failed.revision, false)
+	recovered := waitState(pollPrompts, failed.revision, false)
 	mixed.quiet()
 	prompts.quiet()
+	resourceBaseline := waitState(pollResources, 0, false)
+	template.Store(&pageState{description: "partial template", partial: true})
+	resourceFailure := waitState(pollResources, resourceBaseline.revision, true)
 	current.Store(&pageState{description: "changed"})
-	waitState(recovered.revision, false)
+	waitState(pollPrompts, recovered.revision, false)
 	mixed.eventMethod(promptChangedMethod)
 	prompts.eventMethod(promptChangedMethod)
 	tools.quiet()
@@ -186,6 +220,25 @@ func exerciseIncomingPromptCatalogWire(t *testing.T, db *core.Core, owner, trans
 		map[string]string{"Mcp-Protocol-Version": incomingStatelessVersion, "Mcp-Method": promptFeatureList.method})
 	if !strings.Contains(raw, `"description":"changed"`) {
 		t.Fatalf("ordinary prompts/list did not return the change: %s", raw)
+	}
+	mixed.quiet()
+	resources.quiet()
+	template.Store(&pageState{description: begin})
+	resourceRecovery := waitState(pollResources, resourceFailure.revision, false)
+	mixed.quiet()
+	resources.quiet()
+	template.Store(&pageState{description: "changed template"})
+	waitState(pollResources, resourceRecovery.revision, false)
+	mixed.eventMethod(resourceChangedMethod)
+	resources.eventMethod(resourceChangedMethod)
+	mixed.quiet()
+	resources.quiet()
+	prompts.quiet()
+	other.quiet()
+	_, raw = incomingHTTP(t, endpoint, g.Secret, "", "", catalogTestBody("31", resourceTemplateFeatureList.method, ""),
+		map[string]string{"Mcp-Protocol-Version": incomingStatelessVersion, "Mcp-Method": resourceTemplateFeatureList.method})
+	if !strings.Contains(raw, `"description":"changed template"`) {
+		t.Fatalf("ordinary resources/templates/list did not return the change: %s", raw)
 	}
 	g.Disabled = true
 	if _, err := db.SaveGrant(t.Context(), owner, g); err != nil {
@@ -196,6 +249,7 @@ func exerciseIncomingPromptCatalogWire(t *testing.T, db *core.Core, owner, trans
 	tools.end()
 	closeCatalogTestHandler(t, shutdown)
 	other.end()
+	resources.end()
 	poller.mu.Lock()
 	defer poller.mu.Unlock()
 	if poller.leases != 0 || poller.running != 0 {
@@ -232,6 +286,11 @@ func usePromptCatalogTestPoller(h *incomingHandler, scan promptPollScan) *prompt
 
 func testPromptCatalogSnapshot() catalogPollSnapshot {
 	return catalogPollSnapshot{prompts: featureListSnapshot{sum: catalogFingerprint{1}, items: 1, bytes: 42}}
+}
+
+func testResourceCatalogSnapshot() catalogPollSnapshot {
+	return catalogPollSnapshot{resources: featureListSnapshot{sum: catalogFingerprint{2}, items: 1, bytes: 42},
+		templates: featureListSnapshot{sum: catalogFingerprint{3}, items: 1, bytes: 42}}
 }
 
 func editPromptCatalogTestSnapshot(poller *promptPoller) {
@@ -337,6 +396,227 @@ func TestIncomingPromptCatalogRevokedBeforeEvent(t *testing.T) {
 	f.beforeResolve.Store(&prepare)
 	stream.end()
 	closeCatalogTestHandler(t, shutdown)
+}
+
+func TestIncomingMixedCatalogAdmission(t *testing.T) {
+	const filter = `{"promptsListChanged":true,"resourcesListChanged":true}`
+	for _, mode := range []string{"deadline", "revoked-before-ack", "superseded-before-ack", "stale-resource-limit", "stale-prompt-limit"} {
+		t.Run(mode, func(t *testing.T) {
+			retry := mode == "superseded-before-ack" || strings.HasPrefix(mode, "stale-")
+			f := promptCatalogTestGate()
+			handler, shutdown := NewManagedMCPHandler(f, "")
+			h := handler.(*incomingHandler)
+			h.catalogs.interval = 20 * time.Millisecond
+			h.promptCatalogs.limits.startSpacing = time.Millisecond
+			h.promptCatalogs.admitFor = 250 * time.Millisecond
+			h.promptCatalogs.recheck = 10 * time.Millisecond
+			var poller *promptPoller
+			var bothRetained atomic.Bool
+			poller = usePromptCatalogTestPoller(h, func(ctx context.Context, _ incomingIdentity, key promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
+				if key.target.catalog == pollPrompts {
+					snapshot := testPromptCatalogSnapshot()
+					if mode == "stale-prompt-limit" {
+						snapshot.prompts.items = incomingFeatureLimit + 1
+					}
+					return snapshot, nil, nil
+				}
+				if mode == "deadline" {
+					poller.mu.Lock()
+					bothRetained.Store(len(poller.entries) == 2 && poller.leases == 2)
+					poller.mu.Unlock()
+					<-ctx.Done()
+					return catalogPollSnapshot{}, nil, ctx.Err()
+				}
+				snapshot := testResourceCatalogSnapshot()
+				if mode == "stale-resource-limit" {
+					snapshot.templates.items = incomingFeatureLimit + 1
+				}
+				return snapshot, nil, nil
+			})
+			if mode != "deadline" {
+				id := incomingIdentity{account: "fixture", grant: "fixture-token", path: "/mcp"}
+				key, err := h.promptCatalogs.source.key(t.Context(), id, "source")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, kind := range []polledCatalog{pollPrompts, pollResources} {
+					key.target.catalog = kind
+					lease, err := poller.watchKey(t.Context(), id, key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer lease.close()
+					if _, fresh, changed := lease.view(); !fresh {
+						select {
+						case <-changed:
+						case <-time.After(time.Second):
+							t.Fatal("baseline was never prepared", kind)
+						}
+					}
+				}
+				var gate func()
+				reads := 0
+				var superseded atomic.Bool
+				gate = func() {
+					reads++
+					if reads < 4 { // Initial admission, both views, and the shared confirmation.
+						f.beforeResolve.Store(&gate)
+						return
+					}
+					if mode == "revoked-before-ack" {
+						f.deny.Store(true)
+						return
+					}
+					if reads == 4 {
+						poller.mu.Lock()
+						if mode == "stale-prompt-limit" {
+							key.target.catalog = pollPrompts
+						}
+						entry := poller.entries[key]
+						entry.state.revision++
+						list := &entry.state.snapshot.templates
+						if key.target.catalog == pollPrompts {
+							list = &entry.state.snapshot.prompts
+						}
+						list.items = 1
+						list.sum[0]++
+						poller.mu.Unlock()
+					}
+					if reads > 4 {
+						superseded.Store(true)
+						return
+					}
+					f.beforeResolve.Store(&gate)
+				}
+				f.beforeResolve.Store(&gate)
+				if retry {
+					t.Cleanup(func() {
+						if !superseded.Load() {
+							t.Error("mixed gate accepted a superseded resource baseline")
+						}
+					})
+				}
+			}
+			server := catalogTestServer(h)
+			t.Cleanup(server.Close)
+			stream := openCatalogTestStream(t, server.URL+"/mcp", "", "17", filter)
+			if retry {
+				stream.ackFilter(filter)
+				stream.quiet()
+				closeCatalogTestHandler(t, shutdown)
+				stream.end()
+				return
+			}
+			first := stream.data()
+			if string(first.ID) != "17" || len(first.Error) == 0 || first.Method != "" {
+				t.Fatal("mixed admission failure did not precede ACK", first)
+			}
+			if _, _, ok := stream.next(); ok {
+				t.Fatal("unexpected subscription after rejected initial admission")
+			}
+			if mode == "deadline" && !bothRetained.Load() {
+				t.Fatal("cold mixed admission did not retain both catalogs")
+			}
+			closeCatalogTestHandler(t, shutdown)
+		})
+	}
+}
+
+func TestIncomingMixedCatalogSupersededLimitBeforeEvent(t *testing.T) {
+	const filter = `{"promptsListChanged":true,"resourcesListChanged":true}`
+	f := promptCatalogTestGate()
+	handler, shutdown := NewManagedMCPHandler(f, "")
+	h := handler.(*incomingHandler)
+	h.catalogs.interval = 20 * time.Millisecond
+	h.promptCatalogs.limits.startSpacing = time.Millisecond
+	poller := usePromptCatalogTestPoller(h, func(_ context.Context, _ incomingIdentity, key promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
+		if key.target.catalog == pollPrompts {
+			return testPromptCatalogSnapshot(), nil, nil
+		}
+		return testResourceCatalogSnapshot(), nil, nil
+	})
+	server := catalogTestServer(h)
+	t.Cleanup(server.Close)
+	stream := openCatalogTestStream(t, server.URL+"/mcp", "", "19", filter)
+	stream.ackFilter(filter)
+	edit := func(items int) {
+		poller.mu.Lock()
+		defer poller.mu.Unlock()
+		for key, entry := range poller.entries {
+			if key.target.catalog == pollPrompts {
+				entry.state.revision++
+				entry.state.snapshot.prompts.items = items
+				entry.state.snapshot.prompts.sum[0]++
+			}
+		}
+	}
+	replace := func() { edit(1) }
+	prepare := func() {
+		edit(incomingFeatureLimit + 1)
+		f.beforeResolve.Store(&replace)
+	}
+	f.beforeResolve.Store(&prepare)
+	stream.eventMethod(promptChangedMethod)
+	stream.quiet()
+	closeCatalogTestHandler(t, shutdown)
+	stream.end()
+}
+
+func TestIncomingResourceCatalogAccessChangedBeforeEvent(t *testing.T) {
+	t.Run("rebind", func(t *testing.T) { exerciseResourceAccessChangedBeforeEvent(t, false) })
+	t.Run("revoked", func(t *testing.T) { exerciseResourceAccessChangedBeforeEvent(t, true) })
+}
+
+func exerciseResourceAccessChangedBeforeEvent(t *testing.T, revoke bool) {
+	t.Helper()
+	f := promptCatalogTestGate()
+	handler, shutdown := NewManagedMCPHandler(f, "")
+	h := handler.(*incomingHandler)
+	h.catalogs.interval = 20 * time.Millisecond
+	h.promptCatalogs.limits.interval = 70 * time.Millisecond
+	poller := usePromptCatalogTestPoller(h, func(context.Context, incomingIdentity, promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
+		return testResourceCatalogSnapshot(), nil, nil
+	})
+	server := catalogTestServer(h)
+	t.Cleanup(server.Close)
+	stream := openCatalogTestStream(t, server.URL+"/mcp", "", "18", resourceCatalogTestFilter)
+	stream.ackFilter(resourceCatalogTestFilter)
+	changed := make(chan struct{})
+	rebind := func() {
+		if revoke {
+			f.deny.Store(true)
+		} else {
+			before := f.list.Load()
+			after := *before
+			after.Upstreams = append([]Upstream(nil), before.Upstreams...)
+			after.Upstreams[0].AuthRevision++
+			f.list.Store(&after)
+		}
+		close(changed)
+	}
+	prepare := func() {
+		poller.mu.Lock()
+		for _, entry := range poller.entries {
+			entry.state.revision++
+			entry.state.snapshot.templates.sum[0]++
+		}
+		poller.mu.Unlock()
+		f.beforeResolve.Store(&rebind)
+	}
+	f.beforeResolve.Store(&prepare)
+	select {
+	case <-changed:
+	case <-time.After(time.Second):
+		t.Fatal("candidate never reached generation confirmation")
+	}
+	if revoke {
+		stream.end()
+		closeCatalogTestHandler(t, shutdown)
+		return
+	}
+	stream.quiet()
+	closeCatalogTestHandler(t, shutdown)
+	stream.end()
 }
 
 func TestIncomingPromptCatalogSlowWriter(t *testing.T) {

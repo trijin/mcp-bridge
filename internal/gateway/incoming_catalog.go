@@ -22,6 +22,7 @@ const (
 	catalogListenMethod      = "subscriptions/listen"
 	catalogChangedMethod     = "notifications/tools/list_changed"
 	promptChangedMethod      = "notifications/prompts/list_changed"
+	resourceChangedMethod    = "notifications/resources/list_changed"
 	catalogPollInterval      = 15 * time.Second
 	catalogReadTimeout       = 2 * time.Second
 	catalogWriteTimeout      = 2 * time.Second
@@ -307,8 +308,8 @@ func visibleCatalogFingerprint(ctx context.Context, a Access, version string) (c
 type catalogWatch struct {
 	previous catalogFingerprint
 	stop     context.CancelFunc
-	prompts  *promptCatalogWatch
-	initial  promptCatalogCandidate
+	polled   polledCatalogWatches
+	initial  polledCatalogCandidates
 }
 
 func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdentity, writer *catalogListenWriter) {
@@ -324,8 +325,9 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 			if r.Params == nil || r.Params.Notifications == nil {
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "требуется фильтр уведомлений MCP"}
 			}
-			tools, prompts := r.Params.Notifications.ToolsListChanged, r.Params.Notifications.PromptsListChanged
-			if !tools && !prompts {
+			tools := r.Params.Notifications.ToolsListChanged
+			prompts, resources := r.Params.Notifications.PromptsListChanged, r.Params.Notifications.ResourcesListChanged
+			if !tools && !prompts && !resources {
 				return next(ctx, method, req)
 			}
 			if !writer.admit() {
@@ -337,12 +339,16 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 			stopShutdown := context.AfterFunc(h.catalogs.lifetime, cancel)
 			defer stopShutdown()
 			watch := &catalogWatch{stop: cancel}
-			if prompts {
-				watch.prompts = h.newPromptCatalogWatch(ctx, id)
-				if watch.prompts == nil {
+			for kind, enabled := range [polledCatalogCount]bool{pollPrompts: prompts, pollResources: resources} {
+				if !enabled {
+					continue
+				}
+				polled := h.newPromptCatalogWatch(ctx, id, polledCatalog(kind))
+				if polled == nil {
 					return nil, errCatalogListenUnavailable
 				}
-				defer watch.prompts.close()
+				watch.polled[kind] = polled
+				defer polled.close()
 			}
 			if tools {
 				initial, err := h.catalogFingerprint(ctx, id, incomingStatelessVersion)
@@ -365,9 +371,20 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 				return next(ctx, method, req)
 			}
 			defer watch.stop()
-			if ack.Notifications.PromptsListChanged && watch.prompts != nil {
+			prompts := ack.Notifications.PromptsListChanged
+			resources := ack.Notifications.ResourcesListChanged
+			if prompts && watch.polled[pollPrompts] == nil || resources && watch.polled[pollResources] == nil {
+				return nil, errCatalogListenUnavailable
+			}
+			if !prompts {
+				watch.polled[pollPrompts] = nil
+			}
+			if !resources {
+				watch.polled[pollResources] = nil
+			}
+			if prompts || resources {
 				admission, stopAdmission := context.WithTimeout(ctx, h.promptCatalogs.admitFor)
-				initial, err := watch.prompts.admit(admission, h.promptCatalogs.recheck)
+				initial, err := watch.polled.admit(admission, h.promptCatalogs.recheck)
 				stopAdmission()
 				if err != nil {
 					return nil, errCatalogListenUnavailable
@@ -394,13 +411,25 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 				}
 				sendTools = func() (bool, error) { return send(catalogChangedMethod, notification) }
 			}
-			if ack.Notifications.PromptsListChanged && watch.prompts != nil {
+			var sendPolled polledCatalogSenders
+			if prompts {
 				notification := &mcp.ServerRequest[*mcp.PromptListChangedParams]{
 					Session: session, Params: &mcp.PromptListChangedParams{Meta: meta},
 				}
-				h.watchPromptCatalog(ctx, watch, writer.keepalive, sendTools, func() (bool, error) {
+				sendPolled[pollPrompts] = func() (bool, error) {
 					return send(promptChangedMethod, notification)
-				})
+				}
+			}
+			if resources {
+				notification := &mcp.ServerRequest[*mcp.ResourceListChangedParams]{
+					Session: session, Params: &mcp.ResourceListChangedParams{Meta: meta},
+				}
+				sendPolled[pollResources] = func() (bool, error) {
+					return send(resourceChangedMethod, notification)
+				}
+			}
+			if prompts || resources {
+				h.watchPolledCatalogs(ctx, id, watch, writer.keepalive, sendTools, sendPolled)
 			} else if sendTools != nil {
 				h.watchCatalog(ctx, id, incomingStatelessVersion, watch.previous, writer.keepalive, sendTools)
 			}

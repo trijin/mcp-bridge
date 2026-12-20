@@ -291,7 +291,7 @@ func checkResourcePair(t *testing.T, db *core.Core, owner string) {
 			h := NewMCPHandler(CoreBackend{DB: db}, "").(*incomingHandler)
 			t.Cleanup(func() { _ = h.shutdown(context.Background()) })
 			id := incomingIdentity{account: owner, grant: g.ID, bearer: g.Secret, path: "/mcp"}
-			watch := h.newPromptCatalogWatch(ctx, id)
+			watch := h.newPromptCatalogWatch(ctx, id, pollResources)
 			key, _, _, err := watch.source.resolve(ctx, id, u.ID, pollResources)
 			if err != nil {
 				t.Fatal(err)

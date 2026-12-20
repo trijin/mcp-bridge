@@ -101,6 +101,47 @@ func TestIncomingPromptCatalogProjection(t *testing.T) {
 
 type promptCatalogQueueFixture map[string]Access
 
+func TestIncomingResourceCatalogProjectionBudgets(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		resources, templates featureListSnapshot
+		limited              bool
+	}{
+		{"separate-method-budgets", featureListSnapshot{items: 6000, bytes: 10 << 20, rawBytes: 10 << 20},
+			featureListSnapshot{items: 6000, bytes: 10 << 20, rawBytes: 10 << 20}, false},
+		{"aggregate-resource-items", featureListSnapshot{items: 6000}, featureListSnapshot{}, true},
+		{"aggregate-template-items", featureListSnapshot{}, featureListSnapshot{items: 6000}, true},
+		{"aggregate-resource-raw", featureListSnapshot{rawBytes: maxResponseSize + 1}, featureListSnapshot{}, true},
+		{"aggregate-template-raw", featureListSnapshot{}, featureListSnapshot{rawBytes: maxResponseSize + 1}, true},
+		{"resource-envelope", featureListSnapshot{items: 1, bytes: maxResponseSize}, featureListSnapshot{}, true},
+		{"template-envelope", featureListSnapshot{}, featureListSnapshot{items: 1, bytes: maxResponseSize}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := promptCatalogTestGate()
+			if tc.name == "aggregate-resource-items" || tc.name == "aggregate-template-items" {
+				access := *f.list.Load()
+				access.Upstreams = append(append([]Upstream(nil), access.Upstreams...), Upstream{ID: "second", ResourcesAndPrompts: true})
+				f.list.Store(&access)
+			}
+			h := &incomingHandler{backend: f}
+			source := h.newPromptSnapshotSource()
+			poller := newPromptPoller(defaultPromptPollLimits, source.key, func(context.Context, incomingIdentity, promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
+				return catalogPollSnapshot{resources: tc.resources, templates: tc.templates}, nil, nil
+			})
+			defer func() { _ = poller.shutdown(context.Background()) }()
+			id := incomingIdentity{account: "fixture", grant: "fixture-token"}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			w := &promptCatalogWatch{lifetime: ctx, id: id, source: source, poller: poller, kind: pollResources}
+			defer w.close()
+			_, err := (polledCatalogWatches{pollResources: w}).admit(ctx, promptCatalogRecheck)
+			if (tc.limited && !errors.Is(err, errFeatureListLimit)) || (!tc.limited && err != nil) {
+				t.Fatal("unexpected result for per-method projection limit:", err)
+			}
+		})
+	}
+}
+
 func TestIncomingPromptCatalogRebindAtQuota(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := promptCatalogTestGate()
@@ -117,11 +158,11 @@ func TestIncomingPromptCatalogRebindAtQuota(t *testing.T) {
 		id := incomingIdentity{account: "fixture", grant: "fixture-token"}
 		first := &promptCatalogWatch{lifetime: ctx, id: id, source: source, poller: poller}
 		second := &promptCatalogWatch{lifetime: ctx, id: id, source: source, poller: poller}
-		before, err := first.admit(ctx, time.Second)
+		before, err := (polledCatalogWatches{first}).admit(ctx, time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := second.admit(ctx, time.Second); err != nil {
+		if _, err := (polledCatalogWatches{second}).admit(ctx, time.Second); err != nil {
 			t.Fatal(err)
 		}
 		updated := *f.list.Load()
@@ -134,11 +175,11 @@ func TestIncomingPromptCatalogRebindAtQuota(t *testing.T) {
 		if _, complete, err := second.inspect(ctx); complete || err != nil || len(second.leases) != 1 {
 			t.Fatal("last watcher did not rebind after freeing the old key", err)
 		}
-		after, err := first.admit(ctx, time.Second)
-		if err != nil || len(first.leases) != 1 || after.revisions[0].key == before.revisions[0].key {
+		after, err := (polledCatalogWatches{first}).admit(ctx, time.Second)
+		if err != nil || len(first.leases) != 1 || after[pollPrompts].revisions[0].key == before[pollPrompts].revisions[0].key {
 			t.Fatal("first watcher did not join the new generation", err)
 		}
-		if ok, err := second.confirm(ctx, after); !ok || err != nil {
+		if ok, err := second.confirm(ctx, after[pollPrompts]); !ok || err != nil {
 			t.Fatal("second watcher did not share the refreshed contribution", err)
 		}
 	})
@@ -195,7 +236,7 @@ func TestIncomingPromptCatalogColdQueueDeadline(t *testing.T) {
 		start := time.Now()
 		admission, cancelAdmission := context.WithTimeout(lifetime, promptCatalogAdmission)
 		defer cancelAdmission()
-		if _, err := w.admit(admission, promptCatalogRecheck); !errors.Is(err, context.DeadlineExceeded) {
+		if _, err := (polledCatalogWatches{w}).admit(admission, promptCatalogRecheck); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal("warm-up under full load did not return a bounded admission error", err)
 		}
 		if time.Since(start) != promptCatalogAdmission {
