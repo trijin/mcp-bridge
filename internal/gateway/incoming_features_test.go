@@ -166,7 +166,7 @@ func TestIncomingFeatureTransportMatrix(t *testing.T) {
 				t.Run(in, func(t *testing.T) {
 					cs := incomingMCPClient(t, mcpURL, g.Secret, in, nil)
 					if capabilities := cs.InitializeResult().Capabilities; capabilities.Resources == nil || capabilities.Prompts == nil ||
-						capabilities.Resources.Subscribe || !capabilities.Resources.ListChanged || !capabilities.Prompts.ListChanged {
+						capabilities.Resources.Subscribe != (in == "streamable-2026") || !capabilities.Resources.ListChanged || !capabilities.Prompts.ListChanged {
 						t.Fatal("incorrect advertised features")
 					}
 					resources, err := cs.ListResources(ctx, nil)

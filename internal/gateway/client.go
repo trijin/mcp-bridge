@@ -96,6 +96,14 @@ func configuredHeaders(raw map[string]string) (http.Header, error) {
 
 // Isolate all upstream credentials, including custom headers on SSE POSTs.
 func openSession(ctx context.Context, client *http.Client, u Upstream, mc *mcp.Client, opts *mcp.ClientSessionOptions, listen bool, responses *responseReader) (*mcp.ClientSession, error) {
+	return openSessionWithTransport(ctx, client, u, mc, opts, listen, responses, nil)
+}
+
+// push observes only the dedicated, stateless resource listen. Its request
+// must stay on the endpoint whose access and generation were checked.
+func openSessionWithTransport(ctx context.Context, client *http.Client, u Upstream, mc *mcp.Client, opts *mcp.ClientSessionOptions,
+	listen bool, responses *responseReader, push *resourcePush,
+) (*mcp.ClientSession, error) {
 	if u.AuthError || client == nil || client.Transport == nil {
 		return nil, errUpstream
 	}
@@ -104,7 +112,7 @@ func openSession(ctx context.Context, client *http.Client, u Upstream, mc *mcp.C
 		return nil, errUpstream
 	}
 	c := *client
-	if u.authOAuth || responses != nil && responses.noRedirect {
+	if push != nil || u.authOAuth || responses != nil && responses.noRedirect {
 		c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
 	headers, err := configuredHeaders(u.Headers)
@@ -118,6 +126,7 @@ func openSession(ctx context.Context, client *http.Client, u Upstream, mc *mcp.C
 			return nil, errUpstream
 		}
 		r = r.Clone(r.Context())
+		method := r.Header.Get("Mcp-Method")
 		// A decorated SDK connection does not receive its private sessionUpdated
 		// hook. The response reader reads the negotiated legacy version in
 		// initialize and uses it on later HTTP messages. It has no standalone GET.
@@ -128,6 +137,9 @@ func openSession(ctx context.Context, client *http.Client, u Upstream, mc *mcp.C
 		}
 		for name, values := range headers {
 			r.Header.Set(name, values[0])
+		}
+		if push != nil && r.Header.Get("Mcp-Method") != method {
+			return nil, errUpstream
 		}
 		res, err := client.Transport.RoundTrip(r)
 		if responses != nil && err == nil && (r.Response != nil || res.Header.Get("Mcp-Session-Id") != "") {
@@ -141,7 +153,16 @@ func openSession(ctx context.Context, client *http.Client, u Upstream, mc *mcp.C
 			lastPOST.Store(int32(status))
 		}
 		if err == nil {
+			if push != nil && res.Header.Get("Mcp-Session-Id") != "" {
+				res.Body.Close()
+				return nil, errUpstream
+			}
 			media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
+			if push != nil && r.Method == http.MethodPost && method == catalogListenMethod &&
+				(res.StatusCode != http.StatusOK || media != "text/event-stream") {
+				res.Body.Close()
+				return nil, errUpstream
+			}
 			if responses != nil && responses.legacy != nil && r.Method == http.MethodGet {
 				res.Body = http.MaxBytesReader(nil, res.Body, legacyFormSSEBytes)
 			} else if media != "text/event-stream" || res.StatusCode != http.StatusOK {
@@ -155,18 +176,25 @@ func openSession(ctx context.Context, client *http.Client, u Upstream, mc *mcp.C
 			responses.version.Store(nil)
 			t = responseTransport{Transport: t, reader: responses}
 		}
+		if push != nil {
+			t = resourcePushTransport{Transport: t, push: push}
+		}
 		return mc.Connect(ctx, t, options)
 	}
 	// Only a refresh of the stored catalog may report the dial diagnosis.
 	reportNetworkDenial := responses != nil && responses.method == "tools/list"
 	switch u.Transport {
 	case "auto", "", "streamable":
-		session, err := connectTransport(&mcp.StreamableClientTransport{Endpoint: u.URL, HTTPClient: &c, MaxEventSize: maxResponseSize, MaxRetries: -1, DisableStandaloneSSE: !listen}, opts)
+		eventLimit := maxResponseSize
+		if push != nil {
+			eventLimit = resourcePushEventLimit
+		}
+		session, err := connectTransport(&mcp.StreamableClientTransport{Endpoint: u.URL, HTTPClient: &c, MaxEventSize: eventLimit, MaxRetries: -1, DisableStandaloneSSE: !listen}, opts)
 		if err == nil {
 			return session, nil
 		}
 		status := lastPOST.Load()
-		if u.Transport == "streamable" || (status != 400 && status != 404 && status != 405) {
+		if push != nil || u.Transport == "streamable" || (status != 400 && status != 404 && status != 405) {
 			return nil, upstreamFailure(err, reportNetworkDenial)
 		}
 	case "sse":

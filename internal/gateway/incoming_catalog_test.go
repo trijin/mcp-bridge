@@ -277,7 +277,7 @@ func TestIncomingCatalogSubscriptionWire(t *testing.T) {
 		"Mcp-Protocol-Version": incomingStatelessVersion, "Mcp-Method": "server/discover",
 	})
 	if res.StatusCode != http.StatusOK || !strings.Contains(raw, `"tools":{"listChanged":true}`) ||
-		!strings.Contains(raw, `"prompts":{"listChanged":true}`) || !strings.Contains(raw, `"resources":{"listChanged":true}`) ||
+		!strings.Contains(raw, `"prompts":{"listChanged":true}`) || !strings.Contains(raw, `"subscribe":true`) ||
 		strings.Count(raw, `"listChanged":true`) != 3 {
 		t.Fatalf("unexpected discover response: %s", raw)
 	}

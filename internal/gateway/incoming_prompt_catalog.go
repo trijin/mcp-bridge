@@ -126,23 +126,9 @@ type polledCatalogSenders [polledCatalogCount]func() (bool, error)
 
 func (watches polledCatalogWatches) admit(ctx context.Context, interval time.Duration) (polledCatalogCandidates, error) {
 	for {
-		var candidates polledCatalogCandidates
-		var changes [polledCatalogCount]<-chan struct{}
-		var limitErr error
-		allComplete := true
-		for kind, w := range watches {
-			if w == nil {
-				continue
-			}
-			candidate, complete, err := w.inspect(ctx)
-			if err != nil && !complete {
-				return polledCatalogCandidates{}, err
-			}
-			if err != nil {
-				limitErr = err
-			}
-			candidates[kind], changes[kind] = candidate, w.await
-			allComplete = allComplete && complete
+		candidates, allComplete, limitErr := watches.inspect(ctx)
+		if !allComplete && limitErr != nil {
+			return candidates, limitErr
 		}
 		if allComplete {
 			confirmed, err := watches.confirm(ctx, candidates)
@@ -153,6 +139,12 @@ func (watches polledCatalogWatches) admit(ctx context.Context, interval time.Dur
 				return candidates, limitErr
 			}
 			continue
+		}
+		var changes [polledCatalogCount]<-chan struct{}
+		for kind, watch := range watches {
+			if watch != nil {
+				changes[kind] = watch.await
+			}
 		}
 		timer := time.NewTimer(interval)
 		select {
@@ -165,6 +157,30 @@ func (watches polledCatalogWatches) admit(ctx context.Context, interval time.Dur
 		}
 		timer.Stop()
 	}
+}
+
+func (watches polledCatalogWatches) inspect(ctx context.Context) (polledCatalogCandidates, bool, error) {
+	var candidates polledCatalogCandidates
+	var limitErr error
+	allComplete := true
+	for kind, watch := range watches {
+		if watch == nil {
+			continue
+		}
+		candidate, complete, err := watch.inspect(ctx)
+		if err != nil && !complete {
+			return polledCatalogCandidates{}, false, err
+		}
+		if err != nil {
+			limitErr = err
+		}
+		candidates[kind] = candidate
+		allComplete = allComplete && complete
+	}
+	if !allComplete {
+		return candidates, false, nil
+	}
+	return candidates, true, limitErr
 }
 
 func (w *promptCatalogWatch) inspect(ctx context.Context) (promptCatalogCandidate, bool, error) {
@@ -435,6 +451,7 @@ func (w *promptCatalogWatch) sendCandidate(ctx context.Context, candidate prompt
 
 func (h *incomingHandler) watchPolledCatalogs(ctx context.Context, id incomingIdentity, watch *catalogWatch,
 	keepalive func() error, sendTools func() (bool, error), sendPolled polledCatalogSenders,
+	resource *resourceSubscription, sendResource func() (bool, error),
 ) {
 	var previous [polledCatalogCount]catalogDelivery
 	for kind, c := range watch.initial {
@@ -443,9 +460,15 @@ func (h *incomingHandler) watchPolledCatalogs(ctx context.Context, id incomingId
 	interval := h.catalogs.interval
 	timer := time.NewTimer(interval/2 + rand.N(interval/2))
 	defer timer.Stop()
+	var resourceDone <-chan struct{}
+	if resource != nil {
+		resourceDone = resource.push.done
+	}
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-resourceDone:
 			return
 		case <-timer.C:
 		}
@@ -463,6 +486,9 @@ func (h *incomingHandler) watchPolledCatalogs(ctx context.Context, id incomingId
 			if err := w.sendCandidate(ctx, candidate, complete, err, &previous[kind], send); err != nil {
 				return
 			}
+		}
+		if resource != nil && resource.poll(ctx, sendResource) != nil {
+			return
 		}
 		if ctx.Err() != nil || keepalive() != nil {
 			return

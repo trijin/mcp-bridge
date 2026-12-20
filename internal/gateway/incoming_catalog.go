@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -109,6 +110,9 @@ func (h *incomingHandler) shutdown(ctx context.Context) error {
 	case <-h.catalogSessions.drained:
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+	if err := h.resourceSubscriptions.wait(ctx); err != nil {
+		return err
 	}
 	if poller != nil {
 		return poller.shutdown(ctx)
@@ -306,10 +310,86 @@ func visibleCatalogFingerprint(ctx context.Context, a Access, version string) (c
 }
 
 type catalogWatch struct {
-	previous catalogFingerprint
-	stop     context.CancelFunc
-	polled   polledCatalogWatches
-	initial  polledCatalogCandidates
+	previous      catalogFingerprint
+	stop          context.CancelFunc
+	polled        polledCatalogWatches
+	initial       polledCatalogCandidates
+	resource      *resourceSubscription
+	admission     context.Context
+	preparedLists bool
+}
+
+func (w *catalogWatch) confirmACK(ctx context.Context, lists bool, recheck time.Duration, uriAgreed bool) (*resourceSubscription, error) {
+	resource := w.resource
+	refreshLists := func() error {
+		if !lists {
+			return nil
+		}
+		if w.preparedLists {
+			confirmed, err := w.polled.confirm(ctx, w.initial)
+			if err != nil || confirmed {
+				return err
+			}
+		}
+		initial, err := w.polled.admit(ctx, recheck)
+		if err == nil {
+			w.initial, w.preparedLists = initial, true
+		}
+		return err
+	}
+	if resource != nil && uriAgreed {
+		for range 2 {
+			if err := refreshLists(); err != nil {
+				return nil, err
+			}
+			if err := resource.confirmAdmission(ctx); err != nil {
+				break
+			}
+			if lists {
+				confirmed, err := w.polled.confirm(ctx, w.initial)
+				if err != nil {
+					return nil, err
+				}
+				if !confirmed {
+					current, complete, err := w.polled.inspect(ctx)
+					if err != nil || !complete || !sameCatalogScope(w.initial, current) {
+						continue
+					}
+					confirmed, err := w.polled.confirm(ctx, current)
+					if err != nil {
+						return nil, err
+					}
+					if !confirmed {
+						continue
+					}
+					w.initial = current
+				}
+			}
+			if !resource.push.ended() {
+				resource.endAdmission()
+				return resource, nil
+			}
+			break
+		}
+	}
+	if resource != nil {
+		resource.beginClose()
+	}
+	return nil, refreshLists()
+}
+
+// Poll revisions can advance while reading URI membership, even when both
+// complete catalogs still describe the same projection and upstream generations.
+func sameCatalogScope(previous, current polledCatalogCandidates) bool {
+	for i, old := range previous {
+		fresh := current[i]
+		if old.sum != fresh.sum || !slices.EqualFunc(old.revisions, fresh.revisions, func(a, b promptCatalogRevision) bool {
+			return a.key == b.key
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdentity, writer *catalogListenWriter) {
@@ -327,7 +407,10 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 			}
 			tools := r.Params.Notifications.ToolsListChanged
 			prompts, resources := r.Params.Notifications.PromptsListChanged, r.Params.Notifications.ResourcesListChanged
-			if !tools && !prompts && !resources {
+			uris := r.Params.Notifications.ResourceSubscriptions
+			r.Params.Notifications.ResourceSubscriptions = nil
+			wantURI := len(uris) == 1 && len(uris[0]) <= 4096 && strings.HasPrefix(uris[0], incomingResourcePrefix)
+			if !tools && !prompts && !resources && !wantURI {
 				return next(ctx, method, req)
 			}
 			if !writer.admit() {
@@ -357,6 +440,23 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 				}
 				watch.previous = initial
 			}
+			if wantURI {
+				admission, stopAdmission := context.WithTimeout(ctx, h.promptCatalogs.admitFor)
+				defer stopAdmission()
+				watch.admission = admission
+				if prompts || resources {
+					initial, err := watch.polled.admit(admission, h.promptCatalogs.recheck)
+					if err != nil {
+						return nil, errCatalogListenUnavailable
+					}
+					watch.initial, watch.preparedLists = initial, true
+				}
+				if resource := h.attachResourceSubscription(ctx, admission, id, uris[0]); resource != nil {
+					watch.resource = resource
+					defer resource.close()
+					r.Params.Notifications.ResourceSubscriptions = []string{resource.alias}
+				}
+			}
 			return next(context.WithValue(ctx, catalogWatchKey{}, watch), method, req)
 		}
 	})
@@ -371,6 +471,12 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 				return next(ctx, method, req)
 			}
 			defer watch.stop()
+			admission := watch.admission
+			if admission == nil {
+				var stopAdmission context.CancelFunc
+				admission, stopAdmission = context.WithTimeout(ctx, h.promptCatalogs.admitFor)
+				defer stopAdmission()
+			}
 			prompts := ack.Notifications.PromptsListChanged
 			resources := ack.Notifications.ResourcesListChanged
 			if prompts && watch.polled[pollPrompts] == nil || resources && watch.polled[pollResources] == nil {
@@ -382,14 +488,12 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 			if !resources {
 				watch.polled[pollResources] = nil
 			}
-			if prompts || resources {
-				admission, stopAdmission := context.WithTimeout(ctx, h.promptCatalogs.admitFor)
-				initial, err := watch.polled.admit(admission, h.promptCatalogs.recheck)
-				stopAdmission()
-				if err != nil {
-					return nil, errCatalogListenUnavailable
-				}
-				watch.initial = initial
+			resource, err := watch.confirmACK(admission, prompts || resources, h.promptCatalogs.recheck, len(ack.Notifications.ResourceSubscriptions) == 1)
+			if err != nil {
+				return nil, errCatalogListenUnavailable
+			}
+			if resource == nil {
+				ack.Notifications.ResourceSubscriptions = nil
 			}
 			result, err := next(ctx, method, req)
 			if err != nil || writer.failed.Load() {
@@ -428,8 +532,15 @@ func (h *incomingHandler) addCatalogSubscription(s *mcp.Server, id incomingIdent
 					return send(resourceChangedMethod, notification)
 				}
 			}
-			if prompts || resources {
-				h.watchPolledCatalogs(ctx, id, watch, writer.keepalive, sendTools, sendPolled)
+			if resource != nil {
+				notification := &mcp.ServerRequest[*mcp.ResourceUpdatedNotificationParams]{
+					Session: session, Params: &mcp.ResourceUpdatedNotificationParams{URI: resource.alias, Meta: meta},
+				}
+				h.watchPolledCatalogs(ctx, id, watch, writer.keepalive, sendTools, sendPolled, resource, func() (bool, error) {
+					return send(resourceUpdatedMethod, notification)
+				})
+			} else if prompts || resources {
+				h.watchPolledCatalogs(ctx, id, watch, writer.keepalive, sendTools, sendPolled, nil, nil)
 			} else if sendTools != nil {
 				h.watchCatalog(ctx, id, incomingStatelessVersion, watch.previous, writer.keepalive, sendTools)
 			}

@@ -67,19 +67,20 @@ type incomingLegacy struct {
 }
 
 type incomingHandler struct {
-	backend         IncomingBackend
-	client          *http.Client
-	origin          string
-	stream          http.Handler
-	modern          http.Handler
-	mu              sync.Mutex
-	legacy          map[string]*incomingLegacy
-	forms           pendingForms
-	catalogs        catalogSubscriptions
-	catalogSessions statefulCatalogSessions
-	promptCatalogs  promptCatalogSubscriptions
-	completionRate  *rate.Limiter
-	dcrAdmission    incomingDCRAdmission
+	backend               IncomingBackend
+	client                *http.Client
+	origin                string
+	stream                http.Handler
+	modern                http.Handler
+	mu                    sync.Mutex
+	legacy                map[string]*incomingLegacy
+	forms                 pendingForms
+	catalogs              catalogSubscriptions
+	catalogSessions       statefulCatalogSessions
+	promptCatalogs        promptCatalogSubscriptions
+	resourceSubscriptions resourceSubscriptions
+	completionRate        *rate.Limiter
+	dcrAdmission          incomingDCRAdmission
 }
 
 // NewMCPHandler serves MCP addresses and OAuth endpoints for a configured IncomingOAuth backend.
@@ -91,14 +92,15 @@ func NewMCPHandler(backend IncomingBackend, publicBaseURL string) http.Handler {
 // NewManagedMCPHandler also returns the shutdown hook for long-lived operations.
 func NewManagedMCPHandler(backend IncomingBackend, publicBaseURL string) (http.Handler, func(context.Context) error) {
 	h := &incomingHandler{
-		backend:         backend,
-		client:          HTTPClient(backend.NetworkPolicy),
-		legacy:          make(map[string]*incomingLegacy),
-		catalogs:        newCatalogSubscriptions(),
-		catalogSessions: newStatefulCatalogSessions(),
-		promptCatalogs:  newPromptCatalogSubscriptions(),
-		completionRate:  rate.NewLimiter(20, 40),
-		dcrAdmission:    newIncomingDCRAdmission(),
+		backend:               backend,
+		client:                HTTPClient(backend.NetworkPolicy),
+		legacy:                make(map[string]*incomingLegacy),
+		catalogs:              newCatalogSubscriptions(),
+		catalogSessions:       newStatefulCatalogSessions(),
+		promptCatalogs:        newPromptCatalogSubscriptions(),
+		resourceSubscriptions: newResourceSubscriptions(),
+		completionRate:        rate.NewLimiter(20, 40),
+		dcrAdmission:          newIncomingDCRAdmission(),
 	}
 	if base, err := url.Parse(publicBaseURL); err == nil && base.Host != "" && (base.Scheme == "https" || base.Scheme == "http") {
 		h.origin = base.Scheme + "://" + base.Host
@@ -292,8 +294,23 @@ func (h *incomingHandler) server(id incomingIdentity, modern *modernToolForm, va
 		capabilities.Tools.ListChanged = true
 		capabilities.Prompts.ListChanged = true
 		capabilities.Resources.ListChanged = true
+		capabilities.Resources.Subscribe = true
 	}
 	options := &mcp.ServerOptions{Logger: slog.New(slog.DiscardHandler), Capabilities: capabilities}
+	if completion == statelessCompletion {
+		options.SubscribeHandler = func(ctx context.Context, req *mcp.SubscribeRequest) error {
+			if req == nil || req.Params == nil {
+				return errIncomingDenied
+			}
+			return requireResourceSubscription(ctx, req.Params.URI)
+		}
+		options.UnsubscribeHandler = func(ctx context.Context, req *mcp.UnsubscribeRequest) error {
+			if req == nil || req.Params == nil {
+				return errIncomingDenied
+			}
+			return requireResourceSubscription(ctx, req.Params.URI)
+		}
+	}
 	if completion == statefulCompletion {
 		options.InitializedHandler = func(_ context.Context, req *mcp.InitializedRequest) {
 			h.catalogSessions.markInitialized(statefulCatalogKey{req.GetSession().(*mcp.ServerSession).ID(), id.binding()})
