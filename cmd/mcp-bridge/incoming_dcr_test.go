@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"mcp-bridge/internal/core"
@@ -227,7 +229,20 @@ func TestAppIncomingDCR(t *testing.T) {
 				t.Fatal("MCP refused the refreshed bearer")
 			}
 			var calls atomic.Int32
-			setUpDCRLegacyTool(t, backend, db, owner.ID, link, &calls)
+			allowedLink := setUpDCRLegacyTool(t, backend, db, owner.ID, link, &calls)
+
+			tool := checkDCRModernTool(t, app, linkPath, rotated.AccessToken, &calls)
+			if _, err := db.SaveGrant(ctx, owner.ID, link); err != nil {
+				t.Fatal(err)
+			}
+			before := calls.Load()
+			denied := postDCRModern(t, app, linkPath, rotated.AccessToken, "tools/call", tool, 5, http.StatusBadRequest)
+			if denied.Error == nil || denied.Error.Code != jsonrpc.CodeInvalidParams || len(denied.Result) != 0 || calls.Load() != before {
+				t.Fatal("stateless DCR call bypassed the changed link policy")
+			}
+			if _, err := db.SaveGrant(ctx, owner.ID, allowedLink); err != nil {
+				t.Fatal(err)
+			}
 
 			// A bearer bound to the protected link cannot open a legacy stream at /mcp.
 			getDCRLegacyStream(t, app, "/mcp", rotated.AccessToken, http.StatusUnauthorized).Body.Close()
@@ -249,6 +264,11 @@ func TestAppIncomingDCR(t *testing.T) {
 			if err := db.RevokeIncomingDCRClient(ctx, id); err != nil {
 				t.Fatal(err)
 			}
+			before = calls.Load()
+			postDCRModern(t, app, linkPath, rotated.AccessToken, "tools/call", tool, 6, http.StatusUnauthorized)
+			if calls.Load() != before {
+				t.Fatal("stateless DCR call reached the upstream after registration revocation")
+			}
 			for _, wire := range legacy {
 				wire.post(t, `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`, http.StatusUnauthorized)
 				if err := wire.streamContext.Err(); err != nil {
@@ -267,7 +287,7 @@ func TestAppIncomingDCR(t *testing.T) {
 	}
 }
 
-func setUpDCRLegacyTool(t *testing.T, backend gateway.CoreBackend, db *core.Core, ownerID string, link core.Grant, calls *atomic.Int32) {
+func setUpDCRLegacyTool(t *testing.T, backend gateway.CoreBackend, db *core.Core, ownerID string, link core.Grant, calls *atomic.Int32) core.Grant {
 	t.Helper()
 	ctx := t.Context()
 	if err := db.SetSettings(ctx, ownerID, core.Settings{
@@ -291,9 +311,111 @@ func setUpDCRLegacyTool(t *testing.T, backend gateway.CoreBackend, db *core.Core
 		t.Fatal("legacy fixture catalog did not load")
 	}
 	link.Policy = core.Policy{Upstreams: map[string]core.Selection{u.ID: {Tools: []string{"echo"}}}}
-	if _, err := db.SaveGrant(ctx, ownerID, link); err != nil {
+	link, err = db.SaveGrant(ctx, ownerID, link)
+	if err != nil {
 		t.Fatal(err)
 	}
+	return link
+}
+
+func checkDCRModernTool(t *testing.T, app *httptest.Server, path, token string, calls *atomic.Int32) string {
+	t.Helper()
+	var discovery struct {
+		Capabilities mcp.ServerCapabilities `json:"capabilities"`
+	}
+	postDCRModern(t, app, path, token, "server/discover", "", 1, http.StatusOK).decode(t, &discovery)
+	if discovery.Capabilities.Tools == nil {
+		t.Fatal("2026-07-28 discovery omitted the tools capability")
+	}
+	var list mcp.ListToolsResult
+	postDCRModern(t, app, path, token, "tools/list", "", 2, http.StatusOK).decode(t, &list)
+	if len(list.Tools) != 1 || list.Tools[0] == nil || list.Tools[0].Name == "" || list.Tools[0].Description != "DCR wire fixture" {
+		t.Fatal("stateless DCR tools/list did not return the permitted fixture tool")
+	}
+	tool := list.Tools[0].Name
+	before := calls.Load()
+	postDCRModern(t, app, "/mcp", token, "tools/call", tool, 3, http.StatusUnauthorized)
+	if calls.Load() != before {
+		t.Fatal("stateless DCR call reached the upstream through the wrong resource")
+	}
+	var result mcp.CallToolResult
+	postDCRModern(t, app, path, token, "tools/call", tool, 4, http.StatusOK).decode(t, &result)
+	if result.IsError || calls.Load() != before+1 {
+		t.Fatal("stateless DCR tools/call did not reach the fixture upstream")
+	}
+	return tool
+}
+
+type dcrModernResponse struct {
+	Version string          `json:"jsonrpc"`
+	ID      int             `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *jsonrpc.Error  `json:"error"`
+}
+
+func (response dcrModernResponse) decode(t *testing.T, result any) {
+	t.Helper()
+	if response.Error != nil || len(response.Result) == 0 || response.Result[0] != '{' ||
+		json.Unmarshal(response.Result, result) != nil {
+		t.Fatal("stateless DCR response did not contain a JSON-RPC result")
+	}
+}
+
+func postDCRModern(t *testing.T, app *httptest.Server, path, token, method, name string, id, status int) dcrModernResponse {
+	t.Helper()
+	const version = "2026-07-28"
+	const meta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"` + version +
+		`","io.modelcontextprotocol/clientInfo":{"name":"dcr-wire","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}`
+	params := meta
+	if name != "" {
+		params += fmt.Sprintf(`,"name":%q,"arguments":{}`, name)
+	}
+	message := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":%q,"params":{%s}}`, id, method, params)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, app.URL+path, strings.NewReader(message))
+	if err != nil {
+		t.Fatal("could not create stateless DCR request")
+	}
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Mcp-Protocol-Version", version)
+	req.Header.Set("Mcp-Method", method)
+	if name != "" {
+		req.Header.Set("Mcp-Name", name)
+	}
+	res, err := app.Client().Do(req)
+	if err != nil {
+		t.Fatalf("stateless DCR %s request failed", method)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != status || len(res.Header.Values("Mcp-Session-Id")) != 0 {
+		t.Fatalf("stateless DCR %s returned HTTP %d (want %d) or a session ID", method, res.StatusCode, status)
+	}
+	if status == http.StatusUnauthorized {
+		if res.Header.Get("WWW-Authenticate") != `Bearer resource_metadata="`+app.URL+"/.well-known/oauth-protected-resource"+path+`"` {
+			t.Fatal("stateless DCR rejection did not challenge for the request resource")
+		}
+		return dcrModernResponse{}
+	}
+	var response dcrModernResponse
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("could not read stateless DCR %s response", method)
+	}
+	switch contentType := res.Header.Get("Content-Type"); contentType {
+	case "application/json":
+	case "text/event-stream":
+		// A Streamable HTTP response can carry the result on the POST's SSE stream.
+		body = []byte(readDCRSSEEvent(t, bufio.NewScanner(bytes.NewReader(body)), "message"))
+	default:
+		t.Fatalf("stateless DCR %s returned unexpected Content-Type %q", method, contentType)
+	}
+	if json.Unmarshal(body, &response) != nil || response.Version != "2.0" || response.ID != id {
+		t.Fatalf("stateless DCR %s did not return its JSON-RPC response", method)
+	}
+	return response
 }
 
 type dcrLegacyWire struct {
@@ -334,7 +456,7 @@ func openDCRLegacyWire(t *testing.T, app *httptest.Server, path, token, version 
 	wire := &dcrLegacyWire{
 		client: app.Client(), token: token, events: bufio.NewScanner(res.Body), streamContext: res.Request.Context(),
 	}
-	endpoint, err := url.ParseRequestURI(wire.event(t, "endpoint"))
+	endpoint, err := url.ParseRequestURI(readDCRSSEEvent(t, wire.events, "endpoint"))
 	if err != nil || endpoint.IsAbs() || endpoint.Host != "" || endpoint.Path != path || endpoint.Query().Get("sessionid") == "" {
 		t.Fatal("invalid legacy endpoint for the protected resource")
 	}
@@ -374,16 +496,16 @@ func (wire *dcrLegacyWire) post(t *testing.T, message string, status int) {
 	}
 }
 
-func (wire *dcrLegacyWire) event(t *testing.T, kind string) string {
+func readDCRSSEEvent(t *testing.T, events *bufio.Scanner, kind string) string {
 	t.Helper()
-	for wire.events.Scan() && (wire.events.Text() == "" || strings.HasPrefix(wire.events.Text(), ":")) {
+	for events.Scan() && (events.Text() == "" || strings.HasPrefix(events.Text(), ":")) {
 	}
-	if wire.events.Text() != "event: "+kind || !wire.events.Scan() {
-		t.Fatalf("legacy stream did not deliver an %s event", kind)
+	if events.Text() != "event: "+kind || !events.Scan() {
+		t.Fatalf("SSE stream did not deliver an %s event", kind)
 	}
-	data, ok := strings.CutPrefix(wire.events.Text(), "data: ")
-	if !ok || !wire.events.Scan() || wire.events.Text() != "" {
-		t.Fatalf("legacy stream delivered an invalid %s event", kind)
+	data, ok := strings.CutPrefix(events.Text(), "data: ")
+	if !ok || !events.Scan() || events.Text() != "" {
+		t.Fatalf("SSE stream delivered an incomplete %s event", kind)
 	}
 	return data
 }
@@ -402,7 +524,7 @@ func decodeDCRLegacyResult[T any](t *testing.T, wire *dcrLegacyWire, id int, met
 		Error   json.RawMessage `json:"error"`
 	}
 	var result T
-	if json.Unmarshal([]byte(wire.event(t, "message")), &response) != nil || response.JSONRPC != "2.0" ||
+	if json.Unmarshal([]byte(readDCRSSEEvent(t, wire.events, "message")), &response) != nil || response.JSONRPC != "2.0" ||
 		response.ID != id || len(response.Error) != 0 || len(response.Result) == 0 || response.Result[0] != '{' ||
 		json.Unmarshal(response.Result, &result) != nil {
 		t.Fatalf("legacy %s did not return its JSON-RPC result on the GET stream", method)
