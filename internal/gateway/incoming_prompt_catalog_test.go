@@ -21,11 +21,11 @@ func TestIncomingPromptCatalogProjection(t *testing.T) {
 	h := NewMCPHandler(CoreBackend{DB: db}, "").(*incomingHandler)
 	source := &promptSnapshotSource{h: h}
 	limits := defaultPromptPollLimits
-	p := newPromptPoller(limits, source.key, func(_ context.Context, _ incomingIdentity, key promptPollKey) (promptSnapshot, <-chan struct{}, error) {
+	p := newPromptPoller(limits, source.key, func(_ context.Context, _ incomingIdentity, key promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
 		if key.target.upstream != a.ID {
 			t.Error("upstream outside prompt scope entered the poller")
 		}
-		return promptSnapshot{sum: catalogFingerprint{1}, items: 1, bytes: 42}, nil, nil
+		return catalogPollSnapshot{prompts: featureListSnapshot{sum: catalogFingerprint{1}, items: 1, bytes: 42}}, nil, nil
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -108,7 +108,7 @@ func TestIncomingPromptCatalogRebindAtQuota(t *testing.T) {
 		source := h.newPromptSnapshotSource()
 		limits := defaultPromptPollLimits
 		limits.keys, limits.accountKeys = 1, 1
-		poller := newPromptPoller(limits, source.key, func(context.Context, incomingIdentity, promptPollKey) (promptSnapshot, <-chan struct{}, error) {
+		poller := newPromptPoller(limits, source.key, func(context.Context, incomingIdentity, promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
 			return testPromptCatalogSnapshot(), nil, nil
 		})
 		defer func() { _ = poller.shutdown(context.Background()) }()
@@ -167,12 +167,12 @@ func TestIncomingPromptCatalogColdQueueDeadline(t *testing.T) {
 		}
 		handler := &incomingHandler{backend: fixture}
 		source := handler.newPromptSnapshotSource()
-		poller := newPromptPoller(limits, source.key, func(ctx context.Context, _ incomingIdentity, _ promptPollKey) (promptSnapshot, <-chan struct{}, error) {
+		poller := newPromptPoller(limits, source.key, func(ctx context.Context, _ incomingIdentity, _ promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
 			timer := time.NewTimer(9 * time.Second)
 			defer timer.Stop()
 			select {
 			case <-ctx.Done():
-				return promptSnapshot{}, nil, ctx.Err()
+				return catalogPollSnapshot{}, nil, ctx.Err()
 			case <-timer.C:
 				return testPromptCatalogSnapshot(), nil, nil
 			}

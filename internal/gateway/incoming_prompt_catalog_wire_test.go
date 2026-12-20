@@ -230,8 +230,8 @@ func usePromptCatalogTestPoller(h *incomingHandler, scan promptPollScan) *prompt
 	return c.poller
 }
 
-func testPromptCatalogSnapshot() promptSnapshot {
-	return promptSnapshot{sum: catalogFingerprint{1}, items: 1, bytes: 42}
+func testPromptCatalogSnapshot() catalogPollSnapshot {
+	return catalogPollSnapshot{prompts: featureListSnapshot{sum: catalogFingerprint{1}, items: 1, bytes: 42}}
 }
 
 func editPromptCatalogTestSnapshot(poller *promptPoller) {
@@ -239,7 +239,7 @@ func editPromptCatalogTestSnapshot(poller *promptPoller) {
 	defer poller.mu.Unlock()
 	for _, entry := range poller.entries {
 		entry.state.revision++
-		entry.state.snapshot.sum[0]++
+		entry.state.snapshot.prompts.sum[0]++
 	}
 }
 
@@ -252,10 +252,10 @@ func TestIncomingPromptCatalogAdmission(t *testing.T) {
 			h.catalogs.interval = 20 * time.Millisecond
 			h.promptCatalogs.recheck = 10 * time.Millisecond
 			h.promptCatalogs.admitFor = 100 * time.Millisecond
-			poller := usePromptCatalogTestPoller(h, func(ctx context.Context, _ incomingIdentity, _ promptPollKey) (promptSnapshot, <-chan struct{}, error) {
+			poller := usePromptCatalogTestPoller(h, func(ctx context.Context, _ incomingIdentity, _ promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
 				if mode == "deadline" {
 					<-ctx.Done()
-					return promptSnapshot{}, nil, ctx.Err()
+					return catalogPollSnapshot{}, nil, ctx.Err()
 				}
 				return testPromptCatalogSnapshot(), nil, nil
 			})
@@ -321,7 +321,7 @@ func TestIncomingPromptCatalogRevokedBeforeEvent(t *testing.T) {
 	handler, shutdown := NewManagedMCPHandler(f, "")
 	h := handler.(*incomingHandler)
 	h.catalogs.interval = 25 * time.Millisecond
-	poller := usePromptCatalogTestPoller(h, func(context.Context, incomingIdentity, promptPollKey) (promptSnapshot, <-chan struct{}, error) {
+	poller := usePromptCatalogTestPoller(h, func(context.Context, incomingIdentity, promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
 		return testPromptCatalogSnapshot(), nil, nil
 	})
 	server := catalogTestServer(h)
@@ -344,7 +344,7 @@ func TestIncomingPromptCatalogSlowWriter(t *testing.T) {
 	handler, shutdown := NewManagedMCPHandler(f, "")
 	h := handler.(*incomingHandler)
 	h.catalogs.interval = 25 * time.Millisecond
-	poller := usePromptCatalogTestPoller(h, func(context.Context, incomingIdentity, promptPollKey) (promptSnapshot, <-chan struct{}, error) {
+	poller := usePromptCatalogTestPoller(h, func(context.Context, incomingIdentity, promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
 		return testPromptCatalogSnapshot(), nil, nil
 	})
 	writer, unread := net.Pipe()
@@ -388,7 +388,7 @@ func TestIncomingPromptCatalogAdmissionRebindsOAuth(t *testing.T) {
 	}
 	starts := make(chan attempt, 4)
 	var attempts atomic.Int32
-	poller := usePromptCatalogTestPoller(h, func(_ context.Context, _ incomingIdentity, key promptPollKey) (promptSnapshot, <-chan struct{}, error) {
+	poller := usePromptCatalogTestPoller(h, func(_ context.Context, _ incomingIdentity, key promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
 		starts <- attempt{key, time.Now()}
 		if attempts.Add(1) == 1 {
 			renewed := expired
@@ -396,7 +396,7 @@ func TestIncomingPromptCatalogAdmissionRebindsOAuth(t *testing.T) {
 			renewed.AuthExpiresAt = time.Now().Add(time.Hour)
 			renewed.Headers = map[string]string{"Authorization": "Bearer renewed-fixture"}
 			f.list.Store(&Access{AccountID: "fixture", GrantID: "fixture-token", Upstreams: []Upstream{renewed}})
-			return promptSnapshot{}, nil, errIncomingDenied
+			return catalogPollSnapshot{}, nil, errIncomingDenied
 		}
 		return testPromptCatalogSnapshot(), nil, nil
 	})

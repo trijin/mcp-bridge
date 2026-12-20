@@ -191,10 +191,11 @@ func (w *promptCatalogWatch) readCandidate(keys []promptPollKey) (promptCatalogC
 			continue
 		}
 		candidate.revisions = append(candidate.revisions, promptCatalogRevision{key: key, revision: state.revision})
-		if state.snapshot.items != 0 {
-			_, _ = hash.Write(state.snapshot.sum[:])
-			count += state.snapshot.items
-			size += state.snapshot.bytes
+		snapshot := state.snapshot.prompts
+		if snapshot.items != 0 {
+			_, _ = hash.Write(snapshot.sum[:])
+			count += snapshot.items
+			size += snapshot.bytes
 		}
 	}
 	if w.await != nil {

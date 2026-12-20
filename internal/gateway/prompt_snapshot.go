@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 )
@@ -34,7 +35,7 @@ func (h *incomingHandler) newPromptSnapshotSource() *promptSnapshotSource {
 }
 
 func (s *promptSnapshotSource) key(ctx context.Context, id incomingIdentity, upstream string) (promptPollKey, error) {
-	key, _, _, err := s.resolve(ctx, id, upstream)
+	key, _, _, err := s.resolve(ctx, id, upstream, pollPrompts)
 	return key, err
 }
 
@@ -57,7 +58,7 @@ func (s *promptSnapshotSource) projection(ctx context.Context, id incomingIdenti
 				return nil, errIncomingFeature
 			}
 		}
-		keys = append(keys, s.generation(id.account, u, policy))
+		keys = append(keys, s.generation(id.account, u, policy, pollPrompts))
 	}
 	slices.SortFunc(keys, func(a, b promptPollKey) int {
 		return strings.Compare(a.target.upstream, b.target.upstream)
@@ -65,7 +66,7 @@ func (s *promptSnapshotSource) projection(ctx context.Context, id incomingIdenti
 	return keys, ctx.Err()
 }
 
-func (s *promptSnapshotSource) resolve(ctx context.Context, id incomingIdentity, upstream string,
+func (s *promptSnapshotSource) resolve(ctx context.Context, id incomingIdentity, upstream string, catalog polledCatalog,
 ) (promptPollKey, Upstream, NetworkPolicy, error) {
 	if err := ctx.Err(); err != nil {
 		return promptPollKey{}, Upstream{}, NetworkPolicy{}, err
@@ -82,7 +83,7 @@ func (s *promptSnapshotSource) resolve(ctx context.Context, id incomingIdentity,
 		if err != nil {
 			return promptPollKey{}, Upstream{}, NetworkPolicy{}, errIncomingFeature
 		}
-		return s.generation(id.account, u, policy), u, policy, ctx.Err()
+		return s.generation(id.account, u, policy, catalog), u, policy, ctx.Err()
 	}
 	return promptPollKey{}, Upstream{}, NetworkPolicy{}, errIncomingDenied
 }
@@ -96,7 +97,7 @@ func promptPolicyRules(policy NetworkPolicy) []string {
 	return slices.Compact(rules)
 }
 
-func (s *promptSnapshotSource) generation(owner string, u Upstream, policy NetworkPolicy) promptPollKey {
+func (s *promptSnapshotSource) generation(owner string, u Upstream, policy NetworkPolicy, catalog polledCatalog) promptPollKey {
 	hash := hmac.New(sha256.New, s.secret[:])
 	_ = json.NewEncoder(hash).Encode(struct {
 		URL, Transport                string
@@ -113,23 +114,23 @@ func (s *promptSnapshotSource) generation(owner string, u Upstream, policy Netwo
 		AuthExpiresAt: u.AuthExpiresAt.Unix(), AuthExpiresNanos: u.AuthExpiresAt.Nanosecond(),
 		Headers: u.Headers, NetworkRules: promptPolicyRules(policy),
 	})
-	key := promptPollKey{target: promptTarget{owner: owner, upstream: u.ID}}
+	key := promptPollKey{target: promptTarget{owner: owner, upstream: u.ID, catalog: catalog}}
 	hash.Sum(key.generation[:0])
 	return key
 }
 
 func (s *promptSnapshotSource) scan(ctx context.Context, id incomingIdentity, key promptPollKey,
-) (promptSnapshot, <-chan struct{}, error) {
-	current, upstream, policy, err := s.resolve(ctx, id, key.target.upstream)
+) (catalogPollSnapshot, <-chan struct{}, error) {
+	current, upstream, policy, err := s.resolve(ctx, id, key.target.upstream, key.target.catalog)
 	if err != nil || current != key {
-		return promptSnapshot{}, nil, errIncomingDenied
+		return catalogPollSnapshot{}, nil, errIncomingDenied
 	}
 	guard := func(ctx context.Context, selected Upstream) error {
-		actual, _, rules, err := s.resolve(ctx, id, key.target.upstream)
+		actual, _, rules, err := s.resolve(ctx, id, key.target.upstream, key.target.catalog)
 		if err != nil {
 			return err
 		}
-		if actual != key || s.generation(id.account, selected, rules) != key {
+		if actual != key || s.generation(id.account, selected, rules, key.target.catalog) != key {
 			return errIncomingDenied
 		}
 		return nil
@@ -147,47 +148,70 @@ func (s *promptSnapshotSource) scan(ctx context.Context, id incomingIdentity, ke
 	})
 	var refreshDone <-chan struct{}
 	ctx = context.WithValue(ctx, oauthRefreshObserverKey{}, func(done <-chan struct{}) { refreshDone = done })
-	reader := &responseReader{method: promptFeatureList.method, remaining: promptPollByteLimit}
-	items, err := s.h.collectFeatureListWith(ctx, ctx, id, upstream, reader, promptFeatureList, promptPollPageLimit,
-		incomingFeatureLimit, client, guard)
-	if err != nil {
-		return promptSnapshot{}, refreshDone, err
+	var snapshot catalogPollSnapshot
+	switch key.target.catalog {
+	case pollPrompts:
+		snapshot.prompts, err = s.scanList(ctx, id, upstream, promptFeatureList, client, guard)
+	case pollResources:
+		snapshot.resources, err = s.scanList(ctx, id, upstream, resourceFeatureList, client, guard)
+		if err == nil {
+			snapshot.templates, err = s.scanList(ctx, id, upstream, resourceTemplateFeatureList, client, guard)
+		}
+	default:
+		return catalogPollSnapshot{}, nil, errIncomingFeature
 	}
-	snapshot, err := fingerprintPrompts(ctx, items)
 	if err != nil {
-		return promptSnapshot{}, refreshDone, err
+		return catalogPollSnapshot{}, refreshDone, err
 	}
 	if err := guard(ctx, upstream); err != nil {
-		return promptSnapshot{}, refreshDone, err
+		return catalogPollSnapshot{}, refreshDone, err
 	}
-	return snapshot, refreshDone, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return catalogPollSnapshot{}, refreshDone, err
+	}
+	return snapshot, refreshDone, nil
 }
 
-func fingerprintPrompts(ctx context.Context, items map[string]featureFields) (promptSnapshot, error) {
-	snapshot := promptSnapshot{items: len(items)}
+func (s *promptSnapshotSource) scanList(ctx context.Context, id incomingIdentity, upstream Upstream, spec featureListSpec,
+	client *http.Client, guard func(context.Context, Upstream) error,
+) (featureListSnapshot, error) {
+	reader := &responseReader{method: spec.method, remaining: promptPollByteLimit}
+	items, err := s.h.collectFeatureListWith(ctx, ctx, id, upstream, reader, spec, promptPollPageLimit, incomingFeatureLimit, client, guard)
+	if err != nil {
+		return featureListSnapshot{}, err
+	}
+	snapshot, err := fingerprintFeatureList(ctx, items)
+	reader.mu.Lock()
+	snapshot.rawBytes = promptPollByteLimit - reader.remaining
+	reader.mu.Unlock()
+	return snapshot, err
+}
+
+func fingerprintFeatureList(ctx context.Context, items map[string]featureFields) (featureListSnapshot, error) {
+	snapshot := featureListSnapshot{items: len(items)}
 	hash := sha256.New()
 	encoder := json.NewEncoder(hash)
 	for _, alias := range slices.Sorted(maps.Keys(items)) {
 		if err := ctx.Err(); err != nil {
-			return promptSnapshot{}, err
+			return featureListSnapshot{}, err
 		}
 		raw, err := json.Marshal(items[alias])
 		if err != nil {
-			return promptSnapshot{}, err
+			return featureListSnapshot{}, err
 		}
 		snapshot.bytes += len(raw)
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.UseNumber()
-		item, err := decodePromptValue(decoder)
+		item, err := decodeFeatureListValue(decoder)
 		if err != nil {
-			return promptSnapshot{}, err
+			return featureListSnapshot{}, err
 		}
 		if err := encoder.Encode(item); err != nil {
-			return promptSnapshot{}, err
+			return featureListSnapshot{}, err
 		}
 	}
 	if snapshot.bytes+snapshot.items+2 > maxResponseSize {
-		return promptSnapshot{}, errFeatureListLimit
+		return featureListSnapshot{}, errFeatureListLimit
 	}
 	hash.Sum(snapshot.sum[:0])
 	return snapshot, ctx.Err()
@@ -195,7 +219,7 @@ func fingerprintPrompts(ctx context.Context, items map[string]featureFields) (pr
 
 // Objects are sorted by the encoder. Reject duplicate keys instead of
 // collapsing wire-visible values into an ambiguous object.
-func decodePromptValue(decoder *json.Decoder) (any, error) {
+func decodeFeatureListValue(decoder *json.Decoder) (any, error) {
 	first, err := decoder.Token()
 	if err != nil {
 		return nil, err
@@ -215,7 +239,7 @@ func decodePromptValue(decoder *json.Decoder) (any, error) {
 			if _, duplicate := fields[key]; duplicate {
 				return nil, errIncomingFeature
 			}
-			value, err := decodePromptValue(decoder)
+			value, err := decodeFeatureListValue(decoder)
 			if err != nil {
 				return nil, err
 			}
@@ -226,7 +250,7 @@ func decodePromptValue(decoder *json.Decoder) (any, error) {
 	case json.Delim('['):
 		values := make([]any, 0)
 		for decoder.More() {
-			value, err := decodePromptValue(decoder)
+			value, err := decodeFeatureListValue(decoder)
 			if err != nil {
 				return nil, err
 			}

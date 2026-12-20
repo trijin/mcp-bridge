@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,15 +19,15 @@ import (
 	"mcp-bridge/internal/core"
 )
 
-func TestFingerprintPrompts(t *testing.T) {
+func TestFingerprintFeatureList(t *testing.T) {
 	record := func(raw string) featureFields { return exactFeatureObject([]byte(raw)) }
 	first := map[string]featureFields{
 		"a": record(`{"name":"a","_meta":{"number":9007199254740993,"other":[1,2]}}`),
 		"b": record(`{"name":"b"}`),
 	}
-	makeSnapshot := func(items map[string]featureFields) promptSnapshot {
+	makeSnapshot := func(items map[string]featureFields) featureListSnapshot {
 		t.Helper()
-		result, err := fingerprintPrompts(t.Context(), items)
+		result, err := fingerprintFeatureList(t.Context(), items)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -49,7 +50,7 @@ func TestFingerprintPrompts(t *testing.T) {
 		t.Fatal("order of exposed metadata array was lost")
 	}
 	first["a"] = record(`{"name":"a","_meta":{"duplicate":1,"duplicate":2}}`)
-	if _, err := fingerprintPrompts(t.Context(), first); !errors.Is(err, errIncomingFeature) {
+	if _, err := fingerprintFeatureList(t.Context(), first); !errors.Is(err, errIncomingFeature) {
 		t.Fatal("accepted ambiguous nested object", err)
 	}
 }
@@ -78,6 +79,9 @@ func TestPromptSnapshotCore(t *testing.T) {
 			owner := account.ID
 			t.Run("settings-revision-and-cas", func(t *testing.T) {
 				checkPromptSettingsCAS(t, db, peer, owner)
+			})
+			t.Run("resource-pair", func(t *testing.T) {
+				checkResourcePair(t, db, owner)
 			})
 			for _, name := range []string{
 				"complete", "invalid-second-page", "over-budget", "revoked-before-page", "revoked-on-commit",
@@ -203,11 +207,164 @@ func TestPromptSnapshotCore(t *testing.T) {
 					default:
 						want = errIncomingDenied
 					}
-					if !errors.Is(err, want) || flight != nil || listCalls.Load() != wantCalls || result.items != wantItems ||
-						(err != nil && result != (promptSnapshot{})) || (err == nil && result.sum == (catalogFingerprint{})) {
+					if !errors.Is(err, want) || flight != nil || listCalls.Load() != wantCalls || result.prompts.items != wantItems ||
+						(err != nil && result != (catalogPollSnapshot{})) || (err == nil && result.prompts.sum == (catalogFingerprint{})) {
 						t.Fatalf("snapshot %#v, calls %d, refresh %t, error %v", result, listCalls.Load(), flight != nil, err)
 					}
 				})
+			}
+		})
+	}
+}
+
+func checkResourcePair(t *testing.T, db *core.Core, owner string) {
+	t.Helper()
+	rules := core.Settings{Registration: "open", PrivateMode: "selected", AllowedCIDRs: []string{"127.0.0.1/32"}}
+	if err := db.SetSettings(t.Context(), owner, rules); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"complete", "template-cursor-loop", "template-page-limit", "template-byte-limit", "revoked-between-methods", "rotated-after-template"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			var resources, templates atomic.Int32
+			var change func()
+			var release func()
+			s := mcp.NewServer(implementation, &mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{Resources: &mcp.ResourceCapabilities{}}})
+			s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+				return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+					switch method {
+					case "resources/list":
+						page := resources.Add(1)
+						if name == "revoked-between-methods" {
+							change()
+						}
+						if page == 1 && name == "complete" {
+							return &incomingRawFeature{raw: json.RawMessage(`{"resultType":"complete","nextCursor":"","resources":[]}`)}, nil
+						}
+						return &incomingRawFeature{raw: json.RawMessage(`{"resultType":"complete","resources":[{"name":"a","uri":"file:///a","description":"` +
+							strings.Repeat("x", promptPollByteLimit/2) + `"}]}`)}, nil
+					case "resources/templates/list":
+						page := templates.Add(1)
+						switch name {
+						case "template-cursor-loop":
+							return &incomingRawFeature{raw: json.RawMessage(`{"resultType":"complete","nextCursor":"","resourceTemplates":[]}`)}, nil
+						case "template-page-limit":
+							return &incomingRawFeature{raw: json.RawMessage(`{"resultType":"complete","nextCursor":"` +
+								strconv.Itoa(int(page)) + `","resourceTemplates":[]}`)}, nil
+						case "template-byte-limit":
+							return &incomingRawFeature{raw: json.RawMessage(`{"resultType":"complete","resourceTemplates":[{"name":"t","uriTemplate":"file:///{id}","description":"` +
+								strings.Repeat("x", promptPollByteLimit) + `"}]}`)}, nil
+						case "rotated-after-template":
+							change()
+						case "complete":
+							if page == 1 {
+								return &incomingRawFeature{raw: json.RawMessage(`{"resultType":"complete","nextCursor":"","resourceTemplates":[]}`)}, nil
+							}
+							release()
+						}
+						return &incomingRawFeature{raw: json.RawMessage(`{"resultType":"complete","resourceTemplates":[{"name":"t","uriTemplate":"file:///{id}","description":"` +
+							strings.Repeat("y", promptPollByteLimit/2) + `"}]}`)}, nil
+					default:
+						return next(ctx, method, req)
+					}
+				}
+			})
+			srv := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true}))
+			t.Cleanup(srv.Close)
+			u := featureTestUpstream(t, db, owner, "streamable", srv.URL)
+			g := incomingGrant(t, db, owner, "token", false, core.Policy{
+				Upstreams: map[string]core.Selection{u.ID: {ResourcesAndPrompts: true}},
+			})
+			change = func() {
+				if name == "revoked-between-methods" {
+					g.Policy = core.Policy{}
+					if _, err := db.SaveGrant(ctx, owner, g); err != nil {
+						t.Error(err)
+					}
+				} else {
+					u.Secret = "rotated-resource-fixture"
+					if _, err := db.SaveUpstream(ctx, owner, u); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			h := NewMCPHandler(CoreBackend{DB: db}, "").(*incomingHandler)
+			t.Cleanup(func() { _ = h.shutdown(context.Background()) })
+			id := incomingIdentity{account: owner, grant: g.ID, bearer: g.Secret, path: "/mcp"}
+			watch := h.newPromptCatalogWatch(ctx, id)
+			key, _, _, err := watch.source.resolve(ctx, id, u.ID, pollResources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			onTemplate, finishTemplate := make(chan struct{}), make(chan struct{})
+			finish := sync.OnceFunc(func() { close(finishTemplate) })
+			t.Cleanup(finish)
+			release = func() {
+				close(onTemplate)
+				select {
+				case <-finishTemplate:
+				case <-ctx.Done():
+				}
+			}
+			lease, err := watch.poller.watchKey(ctx, id, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.close()
+			if name == "complete" {
+				select {
+				case <-onTemplate:
+				case <-time.After(5 * time.Second):
+					t.Fatal("template second page did not start")
+				}
+				observer, err := watch.poller.watchKey(ctx, id, key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer observer.close()
+				prompts, err := watch.poller.watch(ctx, id, u.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer prompts.close()
+				watch.poller.mu.Lock()
+				_, runnable, _ := watch.poller.pick(time.Now().Add(defaultPromptPollLimits.startSpacing))
+				watch.poller.mu.Unlock()
+				state, fresh, _ := observer.view()
+				if runnable != nil || observer.entry != lease.entry || fresh || state.revision != 0 {
+					t.Fatal("pair was split, published early, or bypassed the shared worker limit")
+				}
+				finish()
+			}
+			deadline := time.After(8 * time.Second)
+			for {
+				state, fresh, changed := lease.view()
+				if state.revision == 0 {
+					select {
+					case <-changed:
+						continue
+					case <-deadline:
+						t.Fatal("resource scan did not publish an outcome")
+					}
+				}
+				switch name {
+				case "complete":
+					r, tpl := state.snapshot.resources, state.snapshot.templates
+					if !fresh || resources.Load() != 2 || templates.Load() != 2 || r.items != 1 || tpl.items != 1 ||
+						r.sum == tpl.sum || r.rawBytes <= promptPollByteLimit/2 || tpl.rawBytes <= promptPollByteLimit/2 ||
+						r.bytes == 0 || tpl.bytes == 0 || state.snapshot.prompts != (featureListSnapshot{}) {
+						t.Fatalf("unexpected resource pair: %+v", state)
+					}
+				default:
+					wantCalls := map[string]int32{"template-cursor-loop": 2, "template-page-limit": promptPollPageLimit,
+						"template-byte-limit": 1, "revoked-between-methods": 0, "rotated-after-template": 1}
+					limited := name == "template-page-limit" || name == "template-byte-limit"
+					if fresh || !state.failed || state.limited != limited || state.snapshot != (catalogPollSnapshot{}) ||
+						resources.Load() != 1 || templates.Load() != wantCalls[name] {
+						t.Fatalf("partial pair became usable: %+v, calls %d/%d", state, resources.Load(), templates.Load())
+					}
+				}
+				break
 			}
 		})
 	}

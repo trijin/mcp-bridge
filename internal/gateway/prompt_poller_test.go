@@ -10,7 +10,7 @@ import (
 )
 
 type promptTestResult struct {
-	snapshot promptSnapshot
+	snapshot catalogPollSnapshot
 	refresh  <-chan struct{}
 	err      error
 }
@@ -30,14 +30,14 @@ func testPromptPoller(limits promptPollLimits) (*promptPoller, <-chan promptTest
 		key.target = promptTarget{owner: id.account, upstream: upstream}
 		copy(key.generation[:], id.path)
 		return key, nil
-	}, func(ctx context.Context, id incomingIdentity, key promptPollKey) (promptSnapshot, <-chan struct{}, error) {
+	}, func(ctx context.Context, id incomingIdentity, key promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
 		call := promptTestAttempt{ctx: ctx, id: id, key: key, result: make(chan promptTestResult, 1)}
 		calls <- call
 		select {
 		case result := <-call.result: // Some dependencies can deliver after cancellation.
 			return result.snapshot, result.refresh, result.err
 		case <-stop:
-			return promptSnapshot{}, nil, context.Canceled
+			return catalogPollSnapshot{}, nil, context.Canceled
 		}
 	})
 	return p, calls, func() {
@@ -85,11 +85,11 @@ func TestPromptPollerSharesSnapshotsAndFailures(t *testing.T) {
 			t.Fatal("unobserved entry appeared fresh")
 		}
 		noPromptTestAttempt(t, calls)
-		start.result <- promptTestResult{snapshot: promptSnapshot{items: 2, bytes: 42}}
+		start.result <- promptTestResult{snapshot: catalogPollSnapshot{prompts: featureListSnapshot{items: 2, bytes: 42}}}
 		<-changed
 		a, aFresh, _ := first.view()
 		b, bFresh, _ := second.view()
-		if !aFresh || !bFresh || a != b || a.snapshot.items != 2 {
+		if !aFresh || !bFresh || a != b || a.snapshot.prompts.items != 2 {
 			t.Fatal("the complete snapshot was not shared")
 		}
 		time.Sleep(limits.maxAge)
@@ -109,7 +109,7 @@ func TestPromptPollerSharesSnapshotsAndFailures(t *testing.T) {
 			t.Fatal("over-limit attempt did not retain an invalidated previous snapshot or indicate the limit")
 		}
 		recovery := <-calls
-		recovery.result <- promptTestResult{snapshot: promptSnapshot{}}
+		recovery.result <- promptTestResult{snapshot: catalogPollSnapshot{}}
 		<-changed
 		empty, fresh, _ := first.view()
 		if !fresh || empty.failed || empty.revision <= failed.revision {
@@ -135,7 +135,7 @@ func TestPromptPollerCooldownAndLateResult(t *testing.T) {
 		if _, err := p.watch(t.Context(), incomingIdentity{account: "owner"}, "other"); !errors.Is(err, errPromptPollUnavailable) {
 			t.Fatal("reserved cooldown targets exceeded capacity", err)
 		}
-		old.result <- promptTestResult{snapshot: promptSnapshot{items: 9}}
+		old.result <- promptTestResult{snapshot: catalogPollSnapshot{prompts: featureListSnapshot{items: 9}}}
 		noPromptTestAttempt(t, calls)
 		if _, fresh, _ := same.view(); fresh {
 			t.Fatal("late old attempt populated a replacement lease of the same generation")
@@ -146,12 +146,12 @@ func TestPromptPollerCooldownAndLateResult(t *testing.T) {
 		time.Sleep(time.Second)
 		current := <-calls
 		_, _, changed := newGeneration.view()
-		current.result <- promptTestResult{snapshot: promptSnapshot{items: 1}}
+		current.result <- promptTestResult{snapshot: catalogPollSnapshot{prompts: featureListSnapshot{items: 1}}}
 		<-changed
 		if current.key != newGeneration.key {
 			t.Fatal("wrong generation ran after cooldown")
 		}
-		if state, fresh, _ := newGeneration.view(); !fresh || state.snapshot.items != 1 {
+		if state, fresh, _ := newGeneration.view(); !fresh || state.snapshot.prompts.items != 1 {
 			t.Fatal("new generation did not get its result")
 		}
 	})

@@ -11,23 +11,38 @@ import (
 var errPromptPollUnavailable = errors.New("наблюдение за списком промптов недоступно")
 var errPromptPollRebinding = errors.New("ожидается освобождение предыдущего поколения подключения")
 
-type promptTarget struct{ owner, upstream string }
+type polledCatalog uint8
+
+const (
+	pollPrompts polledCatalog = iota
+	pollResources
+)
+
+type promptTarget struct {
+	owner, upstream string
+	catalog         polledCatalog
+}
 
 type promptPollKey struct {
 	target     promptTarget
 	generation [32]byte
 }
 
-type promptSnapshot struct {
-	sum   catalogFingerprint
-	items int
-	bytes int // JSON item bytes without the array, separators or response envelope.
+type featureListSnapshot struct {
+	sum      catalogFingerprint
+	items    int
+	bytes    int // JSON item bytes without the array, separators or response envelope.
+	rawBytes int // Upstream result fields across all pages.
+}
+
+type catalogPollSnapshot struct {
+	prompts, resources, templates featureListSnapshot
 }
 
 type promptPollState struct {
 	revision uint64
 	at       time.Time
-	snapshot promptSnapshot
+	snapshot catalogPollSnapshot
 	failed   bool
 	limited  bool
 }
@@ -44,7 +59,7 @@ var defaultPromptPollLimits = promptPollLimits{
 
 // A scan may return an already-running OAuth refresh, which keeps the worker's
 // slot until the token exchange and its accompanying persistence are done.
-type promptPollScan func(context.Context, incomingIdentity, promptPollKey) (promptSnapshot, <-chan struct{}, error)
+type promptPollScan func(context.Context, incomingIdentity, promptPollKey) (catalogPollSnapshot, <-chan struct{}, error)
 
 type promptPoller struct {
 	mu         sync.Mutex

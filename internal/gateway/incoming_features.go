@@ -384,6 +384,23 @@ var promptFeatureList = featureListSpec{
 	},
 }
 
+var resourceFeatureList = featureListSpec{
+	method:  "resources/list",
+	field:   "resources",
+	itemKey: "uri",
+	call: func(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
+		_, err := cs.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
+		return err
+	},
+}
+
+var resourceTemplateFeatureList = featureListSpec{
+	method:  "resources/templates/list",
+	field:   "resourceTemplates",
+	itemKey: "uriTemplate",
+	call:    listResourceTemplates,
+}
+
 func listResourceTemplates(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
 	_, err := cs.ListResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{Cursor: cursor})
 	return err
@@ -396,20 +413,12 @@ func (h *incomingHandler) listFeatures(ctx, upstreamCtx context.Context, id inco
 	var cursor string
 	switch r := req.(type) {
 	case *mcp.ListResourcesRequest:
-		spec = featureListSpec{
-			method:  "resources/list",
-			field:   "resources",
-			itemKey: "uri",
-			call: func(ctx context.Context, cs *mcp.ClientSession, cursor string) error {
-				_, err := cs.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
-				return err
-			},
-		}
+		spec = resourceFeatureList
 		if r.Params != nil {
 			cursor = r.Params.Cursor
 		}
 	case *mcp.ListResourceTemplatesRequest:
-		spec = featureListSpec{method: "resources/templates/list", field: "resourceTemplates", itemKey: "uriTemplate", call: listResourceTemplates}
+		spec = resourceTemplateFeatureList
 		if r.Params != nil {
 			cursor = r.Params.Cursor
 		}
