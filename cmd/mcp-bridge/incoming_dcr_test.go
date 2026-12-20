@@ -243,6 +243,7 @@ func TestAppIncomingDCR(t *testing.T) {
 			if _, err := db.SaveGrant(ctx, owner.ID, allowedLink); err != nil {
 				t.Fatal(err)
 			}
+			commonToken, commonTool, commonSession := checkDCRCommonResource(t, app, browser, backend, id, linkPath, rotated.AccessToken, tool, session, &calls)
 
 			// A bearer bound to the protected link cannot open a legacy stream at /mcp.
 			getDCRLegacyStream(t, app, "/mcp", rotated.AccessToken, http.StatusUnauthorized).Body.Close()
@@ -264,6 +265,8 @@ func TestAppIncomingDCR(t *testing.T) {
 			if err := db.RevokeIncomingDCRClient(ctx, id); err != nil {
 				t.Fatal(err)
 			}
+			rejectDCRStatefulInit(t, app, "/mcp", commonToken)
+			rejectDCRSessionCall(t, commonSession, commonTool, &calls)
 			before = calls.Load()
 			postDCRModern(t, app, linkPath, rotated.AccessToken, "tools/call", tool, 6, http.StatusUnauthorized)
 			if calls.Load() != before {
@@ -299,7 +302,12 @@ func setUpDCRLegacyTool(t *testing.T, backend gateway.CoreBackend, db *core.Core
 	mcp.AddTool(fixture, &mcp.Tool{Name: "echo", Description: "DCR wire fixture"},
 		func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
 			calls.Add(1)
-			return &mcp.CallToolResult{}, nil, nil
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "echo"}}}, nil, nil
+		})
+	mcp.AddTool(fixture, &mcp.Tool{Name: "common", Description: "DCR common fixture"},
+		func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+			calls.Add(1)
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "common"}}}, nil, nil
 		})
 	upstream := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return fixture }, nil))
 	t.Cleanup(upstream.Close)
@@ -316,6 +324,106 @@ func setUpDCRLegacyTool(t *testing.T, backend gateway.CoreBackend, db *core.Core
 		t.Fatal(err)
 	}
 	return link
+}
+
+func checkDCRCommonResource(t *testing.T, app *httptest.Server, browser *smokeBrowser, backend gateway.CoreBackend,
+	clientID, linkPath, linkToken, linkTool string, linkSession *mcp.ClientSession, calls *atomic.Int32) (string, string, *mcp.ClientSession) {
+	t.Helper()
+	const commonPath = "/mcp"
+	ctx := t.Context()
+	issueCommon := func() string {
+		t.Helper()
+		q := oauthAppAuthorizeParams(app.URL + commonPath)
+		q.Set("client_id", clientID)
+		_, consent := browser.request(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil, http.StatusSeeOther)
+		// The catalog has one upstream. "common" is the first of its two tools.
+		code := approveOAuthAppConsent(browser, commonPath, consent, "")
+		return oauthAppTokenRequest(browser, url.Values{
+			"grant_type": {"authorization_code"}, "client_id": {clientID}, "redirect_uri": {oauthFixtureRedirect},
+			"resource": {app.URL + commonPath}, "code": {code}, "code_verifier": {oauthFixtureVerifier},
+		}, "").AccessToken
+	}
+	commonToken := issueCommon()
+	commonSession := oauthAppSession(t, app, commonPath, commonToken)
+	commonTools := smokeCatalog(t, commonSession, 1)
+	linkTools := smokeCatalog(t, linkSession, 1)
+	if commonTools[0] == nil || linkTools[0] == nil || commonTools[0].Description != "DCR common fixture" ||
+		commonTools[0].Name == linkTool || linkTools[0].Name != linkTool {
+		t.Fatal("DCR authorizations did not keep separate tool catalogs")
+	}
+	commonTool := commonTools[0].Name
+
+	rejectDCRStatefulInit(t, app, commonPath, linkToken)
+	rejectDCRStatefulInit(t, app, linkPath, commonToken)
+	checkCalls := func(session *mcp.ClientSession, allowed, denied, expected string) {
+		t.Helper()
+		rejectDCRSessionCall(t, session, denied, calls)
+		before := calls.Load()
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: allowed})
+		if err != nil || result == nil || result.IsError || len(result.Content) != 1 || calls.Load() != before+1 {
+			t.Fatal("selected DCR tool did not reach the upstream")
+		}
+		if response, ok := result.Content[0].(*mcp.TextContent); !ok || response.Text != expected {
+			t.Fatal("selected DCR tool did not reach its own upstream handler")
+		}
+	}
+	checkCalls(commonSession, commonTool, linkTool, "common")
+	checkCalls(linkSession, linkTool, commonTool, "echo")
+
+	_, grant, err := backend.IncomingOAuth.ResolveAccess(ctx, "", commonToken)
+	if err != nil {
+		t.Fatal("could not identify the common OAuth authorization")
+	}
+	commonPage := "/access/" + grant.ID + "/oauth"
+	browser.csrf = smokeField(t, browser.get(commonPage), "csrf")
+	if location := browser.post(commonPage+"/revoke", url.Values{}); location != "/access" {
+		t.Fatal("owner revocation did not return to the access list")
+	}
+	browser.request(http.MethodGet, commonPage, nil, http.StatusNotFound)
+	rejectDCRStatefulInit(t, app, commonPath, commonToken)
+	rejectDCRSessionCall(t, commonSession, commonTool, calls)
+	checkCalls(linkSession, linkTool, commonTool, "echo")
+
+	// Keep both resources authorized when the enclosing test revokes the registration.
+	nextCommonToken := issueCommon()
+	nextCommonSession := oauthAppSession(t, app, commonPath, nextCommonToken)
+	checkCalls(nextCommonSession, commonTool, linkTool, "common")
+	return nextCommonToken, commonTool, nextCommonSession
+}
+
+func rejectDCRSessionCall(t *testing.T, session *mcp.ClientSession, tool string, calls *atomic.Int32) {
+	t.Helper()
+	before := calls.Load()
+	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: tool})
+	if err == nil && (result == nil || !result.IsError) || calls.Load() != before {
+		t.Fatal("denied DCR tool call reached the upstream or reported success")
+	}
+}
+
+func rejectDCRStatefulInit(t *testing.T, app *httptest.Server, path, token string) {
+	t.Helper()
+	const version = "2025-11-25"
+	const body = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"` + version +
+		`","capabilities":{},"clientInfo":{"name":"dcr-wire","version":"1"}}}`
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, app.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal("could not create Streamable HTTP initialization")
+	}
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Mcp-Protocol-Version", version)
+	res, err := app.Client().Do(req)
+	if err != nil {
+		t.Fatal("Streamable HTTP initialization request failed")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized || len(res.Header.Values("Mcp-Session-Id")) != 0 ||
+		res.Header.Get("WWW-Authenticate") != `Bearer resource_metadata="`+app.URL+"/.well-known/oauth-protected-resource"+path+`"` {
+		t.Fatalf("rejected Streamable HTTP initialization returned HTTP %d or an unexpected challenge or session ID", res.StatusCode)
+	}
 }
 
 func checkDCRModernTool(t *testing.T, app *httptest.Server, path, token string, calls *atomic.Int32) string {
