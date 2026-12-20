@@ -1,17 +1,24 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"mcp-bridge/internal/core"
+	"mcp-bridge/internal/gateway"
 )
 
 func TestAppIncomingDCR(t *testing.T) {
@@ -211,12 +218,42 @@ func TestAppIncomingDCR(t *testing.T) {
 				"grant_type": {"authorization_code"}, "client_id": {id}, "redirect_uri": {oauthFixtureRedirect},
 				"resource": {base + linkPath}, "code": {code}, "code_verifier": {oauthFixtureVerifier},
 			}, "")
-			session := oauthAppSession(t, app, linkPath, pair.AccessToken)
+			rotated := oauthAppTokenRequest(browser, url.Values{
+				"grant_type": {"refresh_token"}, "client_id": {id}, "resource": {base + linkPath},
+				"refresh_token": {pair.RefreshToken},
+			}, "")
+			session := oauthAppSession(t, app, linkPath, rotated.AccessToken)
 			if _, err := session.ListTools(ctx, nil); err != nil {
-				t.Fatal("MCP refused the newly issued bearer")
+				t.Fatal("MCP refused the refreshed bearer")
+			}
+			var calls atomic.Int32
+			setUpDCRLegacyTool(t, backend, db, owner.ID, link, &calls)
+
+			// A bearer bound to the protected link cannot open a legacy stream at /mcp.
+			getDCRLegacyStream(t, app, "/mcp", rotated.AccessToken, http.StatusUnauthorized).Body.Close()
+			var legacy []*dcrLegacyWire
+			for _, version := range []string{"2024-11-05", "2025-11-25"} {
+				wire := openDCRLegacyWire(t, app, linkPath, rotated.AccessToken, version)
+				list := decodeDCRLegacyResult[mcp.ListToolsResult](t, wire, 2, "tools/list", "")
+				if len(list.Tools) != 1 || list.Tools[0] == nil || list.Tools[0].Description != "DCR wire fixture" {
+					t.Fatalf("HTTP+SSE %s did not list the fixture tool", version)
+				}
+				before := calls.Load()
+				result := decodeDCRLegacyResult[mcp.CallToolResult](t, wire, 3, "tools/call",
+					fmt.Sprintf(`{"name":%q,"arguments":{}}`, list.Tools[0].Name))
+				if result.IsError || calls.Load() != before+1 {
+					t.Fatalf("HTTP+SSE %s did not call the fixture tool", version)
+				}
+				legacy = append(legacy, wire)
 			}
 			if err := db.RevokeIncomingDCRClient(ctx, id); err != nil {
 				t.Fatal(err)
+			}
+			for _, wire := range legacy {
+				wire.post(t, `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`, http.StatusUnauthorized)
+				if err := wire.streamContext.Err(); err != nil {
+					t.Fatal("legacy GET context ended before the revocation check")
+				}
 			}
 			if _, err := session.ListTools(ctx, nil); err == nil {
 				t.Fatal("open MCP session retained a revoked DCR registration")
@@ -228,4 +265,147 @@ func TestAppIncomingDCR(t *testing.T) {
 			browser.request(http.MethodGet, discovery, nil, http.StatusNotFound)
 		})
 	}
+}
+
+func setUpDCRLegacyTool(t *testing.T, backend gateway.CoreBackend, db *core.Core, ownerID string, link core.Grant, calls *atomic.Int32) {
+	t.Helper()
+	ctx := t.Context()
+	if err := db.SetSettings(ctx, ownerID, core.Settings{
+		Registration: "admin-create", PrivateMode: "selected", AllowedCIDRs: []string{"127.0.0.1/32"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fixture := mcp.NewServer(&mcp.Implementation{Name: "dcr-legacy-fixture", Version: "1"}, nil)
+	mcp.AddTool(fixture, &mcp.Tool{Name: "echo", Description: "DCR wire fixture"},
+		func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+			calls.Add(1)
+			return &mcp.CallToolResult{}, nil, nil
+		})
+	upstream := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return fixture }, nil))
+	t.Cleanup(upstream.Close)
+	u, err := db.SaveUpstream(ctx, ownerID, core.Upstream{Name: "DCR legacy upstream", URL: upstream.URL, Transport: "streamable", Auth: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.Refresh(ctx, ownerID, u.ID); err != nil {
+		t.Fatal("legacy fixture catalog did not load")
+	}
+	link.Policy = core.Policy{Upstreams: map[string]core.Selection{u.ID: {Tools: []string{"echo"}}}}
+	if _, err := db.SaveGrant(ctx, ownerID, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type dcrLegacyWire struct {
+	client        *http.Client
+	endpoint      string
+	token         string
+	events        *bufio.Scanner
+	streamContext context.Context
+}
+
+func getDCRLegacyStream(t *testing.T, app *httptest.Server, path, token string, status int) *http.Response {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, app.URL+path, nil)
+	if err != nil {
+		t.Fatal("could not create legacy GET")
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := app.Client().Do(req)
+	if err != nil {
+		t.Fatal("legacy GET failed")
+	}
+	t.Cleanup(func() { res.Body.Close() })
+	if res.StatusCode != status {
+		t.Fatalf("legacy GET returned HTTP %d, want %d", res.StatusCode, status)
+	}
+	return res
+}
+
+func openDCRLegacyWire(t *testing.T, app *httptest.Server, path, token, version string) *dcrLegacyWire {
+	t.Helper()
+	res := getDCRLegacyStream(t, app, path, token, http.StatusOK)
+	if res.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatal("legacy GET did not return an SSE stream")
+	}
+	wire := &dcrLegacyWire{
+		client: app.Client(), token: token, events: bufio.NewScanner(res.Body), streamContext: res.Request.Context(),
+	}
+	endpoint, err := url.ParseRequestURI(wire.event(t, "endpoint"))
+	if err != nil || endpoint.IsAbs() || endpoint.Host != "" || endpoint.Path != path || endpoint.Query().Get("sessionid") == "" {
+		t.Fatal("invalid legacy endpoint for the protected resource")
+	}
+	wire.endpoint = app.URL + endpoint.String()
+	result := decodeDCRLegacyResult[mcp.InitializeResult](t, wire, 1, "initialize",
+		fmt.Sprintf(`{"protocolVersion":%q,"capabilities":{},"clientInfo":{"name":"dcr-wire","version":"1"}}`, version))
+	if result.ProtocolVersion != version {
+		t.Fatalf("HTTP+SSE negotiated %q, want %q", result.ProtocolVersion, version)
+	}
+	wire.post(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`, http.StatusAccepted)
+	return wire
+}
+
+func (wire *dcrLegacyWire) post(t *testing.T, message string, status int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, wire.endpoint, strings.NewReader(message))
+	if err != nil {
+		t.Fatal("could not create legacy POST")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+wire.token)
+	res, err := wire.client.Do(req)
+	if err != nil {
+		t.Fatal("legacy POST failed")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != status {
+		t.Fatalf("legacy POST returned HTTP %d, want %d", res.StatusCode, status)
+	}
+	if status == http.StatusAccepted {
+		body, err := io.ReadAll(res.Body)
+		if err != nil || len(body) != 0 {
+			t.Fatal("accepted legacy POST did not return an empty body")
+		}
+	}
+}
+
+func (wire *dcrLegacyWire) event(t *testing.T, kind string) string {
+	t.Helper()
+	for wire.events.Scan() && (wire.events.Text() == "" || strings.HasPrefix(wire.events.Text(), ":")) {
+	}
+	if wire.events.Text() != "event: "+kind || !wire.events.Scan() {
+		t.Fatalf("legacy stream did not deliver an %s event", kind)
+	}
+	data, ok := strings.CutPrefix(wire.events.Text(), "data: ")
+	if !ok || !wire.events.Scan() || wire.events.Text() != "" {
+		t.Fatalf("legacy stream delivered an invalid %s event", kind)
+	}
+	return data
+}
+
+func decodeDCRLegacyResult[T any](t *testing.T, wire *dcrLegacyWire, id int, method, params string) T {
+	t.Helper()
+	message := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":%q`, id, method)
+	if params != "" {
+		message += `,"params":` + params
+	}
+	wire.post(t, message+"}", http.StatusAccepted)
+	var response struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      int             `json:"id"`
+		Result  json.RawMessage `json:"result"`
+		Error   json.RawMessage `json:"error"`
+	}
+	var result T
+	if json.Unmarshal([]byte(wire.event(t, "message")), &response) != nil || response.JSONRPC != "2.0" ||
+		response.ID != id || len(response.Error) != 0 || len(response.Result) == 0 || response.Result[0] != '{' ||
+		json.Unmarshal(response.Result, &result) != nil {
+		t.Fatalf("legacy %s did not return its JSON-RPC result on the GET stream", method)
+	}
+	return result
 }
