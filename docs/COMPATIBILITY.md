@@ -78,7 +78,9 @@ Streamable HTTP 2026-07-28 объявляет `prompts.listChanged`. Событ�
 
 ## Изменения списков ресурсов
 
-Streamable HTTP 2026-07-28 объявляет `resources.listChanged`. Клиент согласует `resourcesListChanged`; событие `notifications/resources/list_changed` означает, что пора перечитать `resources/list` и `resources/templates/list`. Синтетические проверки Bridge охватывают локальные upstream Streamable HTTP 2026-07-28 и HTTP+SSE 2025-11-25, ручные Bearer-токены, общий и ресурсный фильтры, SQLite и PostgreSQL. URI-подписки и ресурсные события на старых входящих версиях остаются открытыми. [T005d3g3](tasks/T005d3g3.md).
+Streamable HTTP 2026-07-28 объявляет `resources.listChanged`. Клиент согласует `resourcesListChanged`; событие `notifications/resources/list_changed` означает, что пора перечитать `resources/list` и `resources/templates/list`. Синтетические проверки Bridge охватывают локальные upstream Streamable HTTP 2026-07-28 и HTTP+SSE 2025-11-25, ручные Bearer-токены, общий и ресурсный фильтры, SQLite и PostgreSQL. [T005d3g3](tasks/T005d3g3.md).
+
+Входящий Streamable HTTP 2025-11-25 передаёт изменения списков промптов и ресурсов в отдельный GET SSE той же сессии после объявления флагов в `initialize`. Синтетические проверки Bridge используют локальный исходящий Streamable HTTP, ручной Bearer-токен, SQLite и PostgreSQL. Проверены начальные события, изменение шаблонов, конкурентный POST, общие квоты двух входящих версий и отзыв. URI-подписки и доставка сетевых списков на остальных входящих сочетаниях остаются открытыми. [T005d3g4b](tasks/T005d3g4b.md).
 
 ## Предыдущие проверки
 

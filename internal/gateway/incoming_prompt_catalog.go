@@ -55,20 +55,26 @@ func (c *promptCatalogSubscriptions) stop() *promptPoller {
 }
 
 var (
-	promptListEnvelopeBytes   = catalogListEnvelopeBytes("prompts")
-	resourceListEnvelopeBytes = catalogListEnvelopeBytes("resources")
-	templateListEnvelopeBytes = catalogListEnvelopeBytes("resourceTemplates")
+	statelessCatalogEnvelopes = catalogListEnvelopeSizes(incomingStatelessVersion)
+	statefulCatalogEnvelopes  = catalogListEnvelopeSizes(incomingStatefulCompletionVersion)
 )
 
-func catalogListEnvelopeBytes(field string) func() (int, error) {
-	return sync.OnceValues(func() (int, error) {
-		empty, err := incomingFeatureResult(featureFields{field: json.RawMessage("[]")}, incomingStatelessVersion, true)
-		if err != nil {
-			return 0, err
-		}
-		raw, err := json.Marshal(empty)
-		return len(raw), err
-	})
+type catalogListEnvelopes struct {
+	prompts, resources, templates func() (int, error)
+}
+
+func catalogListEnvelopeSizes(version string) catalogListEnvelopes {
+	forField := func(field string) func() (int, error) {
+		return sync.OnceValues(func() (int, error) {
+			empty, err := incomingFeatureResult(featureFields{field: json.RawMessage("[]")}, version, true)
+			if err != nil {
+				return 0, err
+			}
+			raw, err := json.Marshal(empty)
+			return len(raw), err
+		})
+	}
+	return catalogListEnvelopes{prompts: forField("prompts"), resources: forField("resources"), templates: forField("resourceTemplates")}
 }
 
 type promptCatalogRevision struct {
@@ -100,8 +106,14 @@ type promptCatalogWatch struct {
 }
 
 func (w *promptCatalogWatch) close() {
+	w.poller.mu.Lock()
+	defer w.poller.mu.Unlock()
+	w.closeLocked()
+}
+
+func (w *promptCatalogWatch) closeLocked() {
 	for key, lease := range w.leases {
-		lease.close()
+		lease.closeLocked()
 		delete(w.leases, key)
 	}
 	clear(w.limits)
@@ -168,20 +180,58 @@ func (w *promptCatalogWatch) candidate(ctx context.Context) (promptCatalogCandid
 	if err != nil {
 		return promptCatalogCandidate{}, false, err
 	}
-	for i := range keys {
-		keys[i].target.catalog = w.kind
-	}
+	keys = w.keysForKind(keys)
 	if len(keys) > w.poller.limits.accountKeys {
 		w.close()
 		return promptCatalogCandidate{}, false, errPromptPollUnavailable
 	}
+	if err := w.retainProjection(keys); errors.Is(err, errPromptPollRebinding) {
+		// A peer still holds the old generation. Keep the remaining
+		// leases and refresh the projection on the next bounded check.
+		w.await = nil
+		return promptCatalogCandidate{}, false, nil
+	} else if err != nil {
+		w.close()
+		return promptCatalogCandidate{}, false, err
+	}
+	candidate, complete, err := w.readCandidate(keys, statelessCatalogEnvelopes)
+	if lifetimeErr := w.lifetime.Err(); complete && lifetimeErr != nil {
+		return promptCatalogCandidate{}, false, lifetimeErr
+	}
+	return candidate, complete, err
+}
+
+func (w *promptCatalogWatch) keysForKind(keys []promptPollKey) []promptPollKey {
+	if w.kind == pollPrompts {
+		return keys
+	}
+	keys = slices.Clone(keys)
+	for i := range keys {
+		keys[i].target.catalog = w.kind
+	}
+	return keys
+}
+
+func (w *promptCatalogWatch) retainProjection(keys []promptPollKey) error {
+	p := w.poller
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	w.releaseOutsideLocked(keys)
+	p.prune(time.Now())
+	return w.retainLocked(keys)
+}
+
+func (w *promptCatalogWatch) releaseOutsideLocked(keys []promptPollKey) {
 	for key, lease := range w.leases {
 		if !slices.Contains(keys, key) {
-			lease.close()
+			lease.closeLocked()
 			delete(w.leases, key)
 			delete(w.limits, key)
 		}
 	}
+}
+
+func (w *promptCatalogWatch) retainLocked(keys []promptPollKey) error {
 	if len(keys) > 0 && w.leases == nil {
 		w.leases = make(map[promptPollKey]*promptPollLease)
 	}
@@ -189,24 +239,13 @@ func (w *promptCatalogWatch) candidate(ctx context.Context) (promptCatalogCandid
 		if w.leases[key] != nil {
 			continue
 		}
-		lease, err := w.poller.watchKey(w.lifetime, w.id, key)
-		if errors.Is(err, errPromptPollRebinding) {
-			// A peer still holds the old generation. Keep the remaining
-			// leases and refresh the projection on the next bounded check.
-			w.await = nil
-			return promptCatalogCandidate{}, false, nil
-		}
+		lease, err := w.poller.watchKeyLocked(w.lifetime, w.id, key)
 		if err != nil {
-			w.close()
-			return promptCatalogCandidate{}, false, err
+			return err
 		}
 		w.leases[key] = lease
 	}
-	candidate, complete, err := w.readCandidate(keys)
-	if lifetimeErr := w.lifetime.Err(); complete && lifetimeErr != nil {
-		return promptCatalogCandidate{}, false, lifetimeErr
-	}
-	return candidate, complete, err
+	return nil
 }
 
 type catalogListSummary struct {
@@ -240,7 +279,7 @@ func (s catalogListSummary) check(envelopeBytes func() (int, error)) error {
 	return nil
 }
 
-func (w *promptCatalogWatch) readCandidate(keys []promptPollKey) (promptCatalogCandidate, bool, error) {
+func (w *promptCatalogWatch) readCandidate(keys []promptPollKey, envelopes catalogListEnvelopes) (promptCatalogCandidate, bool, error) {
 	candidate := promptCatalogCandidate{revisions: make([]promptCatalogRevision, 0, len(keys))}
 	first := catalogListSummary{hash: sha256.New()}
 	var templates catalogListSummary
@@ -274,10 +313,10 @@ func (w *promptCatalogWatch) readCandidate(keys []promptPollKey) (promptCatalogC
 		return promptCatalogCandidate{}, false, nil
 	}
 	if w.kind == pollResources {
-		if err := first.check(resourceListEnvelopeBytes); err != nil {
+		if err := first.check(envelopes.resources); err != nil {
 			return candidate, true, err
 		}
-		if err := templates.check(templateListEnvelopeBytes); err != nil {
+		if err := templates.check(envelopes.templates); err != nil {
 			return candidate, true, err
 		}
 		var sums [sha256.Size * 2]byte
@@ -285,7 +324,7 @@ func (w *promptCatalogWatch) readCandidate(keys []promptPollKey) (promptCatalogC
 		templates.hash.Sum(sums[sha256.Size:sha256.Size])
 		candidate.sum = sha256.Sum256(sums[:])
 	} else {
-		if err := first.check(promptListEnvelopeBytes); err != nil {
+		if err := first.check(envelopes.prompts); err != nil {
 			return candidate, true, err
 		}
 		first.hash.Sum(candidate.sum[:0])
@@ -359,12 +398,46 @@ func (watches polledCatalogWatches) confirm(ctx context.Context, candidates poll
 	return ctx.Err() == nil, ctx.Err()
 }
 
+type catalogDelivery struct {
+	sum         catalogFingerprint
+	hasBaseline bool
+}
+
+func (w *promptCatalogWatch) sendCandidate(ctx context.Context, candidate promptCatalogCandidate, complete bool, readErr error,
+	previous *catalogDelivery, send func() (bool, error),
+) error {
+	if readErr != nil && !complete {
+		return readErr
+	}
+	if !complete || readErr == nil && previous.hasBaseline && candidate.sum == previous.sum {
+		return nil
+	}
+	confirmed, err := w.confirm(ctx, candidate)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !confirmed {
+		return nil
+	}
+	if readErr != nil {
+		return readErr
+	}
+	sent, err := send()
+	if err == nil && sent {
+		*previous = catalogDelivery{sum: candidate.sum, hasBaseline: true}
+	}
+	return err
+}
+
 func (h *incomingHandler) watchPolledCatalogs(ctx context.Context, id incomingIdentity, watch *catalogWatch,
 	keepalive func() error, sendTools func() (bool, error), sendPolled polledCatalogSenders,
 ) {
-	previous := [polledCatalogCount]catalogFingerprint{}
+	var previous [polledCatalogCount]catalogDelivery
 	for kind, c := range watch.initial {
-		previous[kind] = c.sum
+		previous[kind] = catalogDelivery{sum: c.sum, hasBaseline: true}
 	}
 	interval := h.catalogs.interval
 	timer := time.NewTimer(interval/2 + rand.N(interval/2))
@@ -386,25 +459,8 @@ func (h *incomingHandler) watchPolledCatalogs(ctx context.Context, id incomingId
 			}
 			w := watch.polled[kind]
 			candidate, complete, err := w.inspect(ctx)
-			if err != nil && !complete {
+			if err := w.sendCandidate(ctx, candidate, complete, err, &previous[kind], send); err != nil {
 				return
-			}
-			if !complete || err == nil && candidate.sum == previous[kind] {
-				continue
-			}
-			confirmed, confirmErr := w.confirm(ctx, candidate)
-			if confirmErr != nil || ctx.Err() != nil || confirmed && err != nil {
-				return
-			}
-			if !confirmed {
-				continue
-			}
-			sent, err := send()
-			if err != nil {
-				return
-			}
-			if sent {
-				previous[kind] = candidate.sum
 			}
 		}
 		if ctx.Err() != nil || keepalive() != nil {

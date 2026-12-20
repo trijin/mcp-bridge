@@ -165,9 +165,10 @@ func TestIncomingFeatureTransportMatrix(t *testing.T) {
 			for _, in := range []string{"streamable-2026", "streamable-2025", "sse"} {
 				t.Run(in, func(t *testing.T) {
 					cs := incomingMCPClient(t, mcpURL, g.Secret, in, nil)
+					wantListChanges := in == "streamable-2026" || in == "streamable-2025"
 					if capabilities := cs.InitializeResult().Capabilities; capabilities.Resources == nil || capabilities.Prompts == nil ||
-						capabilities.Resources.Subscribe || capabilities.Resources.ListChanged != (in == "streamable-2026") ||
-						capabilities.Prompts.ListChanged != (in == "streamable-2026") {
+						capabilities.Resources.Subscribe || capabilities.Resources.ListChanged != wantListChanges ||
+						capabilities.Prompts.ListChanged != wantListChanges {
 						t.Fatal("incorrect advertised features")
 					}
 					resources, err := cs.ListResources(ctx, nil)

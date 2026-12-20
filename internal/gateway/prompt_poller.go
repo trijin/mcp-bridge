@@ -139,12 +139,16 @@ func (p *promptPoller) watch(ctx context.Context, id incomingIdentity, upstream 
 
 // Only a generation resolved for this identity may be passed here.
 func (p *promptPoller) watchKey(ctx context.Context, id incomingIdentity, key promptPollKey) (*promptPollLease, error) {
-	if id.account != key.target.owner {
-		return nil, errIncomingDenied
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.prune(time.Now())
+	return p.watchKeyLocked(ctx, id, key)
+}
+
+func (p *promptPoller) watchKeyLocked(ctx context.Context, id incomingIdentity, key promptPollKey) (*promptPollLease, error) {
+	if id.account != key.target.owner {
+		return nil, errIncomingDenied
+	}
 	if ctx.Err() != nil || p.ctx.Err() != nil || p.leases >= p.limits.leases {
 		return nil, errPromptPollUnavailable
 	}

@@ -15,8 +15,11 @@ import (
 const (
 	statefulCatalogSessionsTotal      = 256
 	statefulCatalogSessionsPerAccount = 16
+	statefulCatalogUpstreamsPerGET    = 2
 	statefulCatalogPreamble           = ": ok\n\n"
 	statefulCatalogMarker             = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"" + catalogChangedMethod + "\"}\n\n"
+	statefulPromptCatalogMarker       = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"" + promptChangedMethod + "\"}\n\n"
+	statefulResourceCatalogMarker     = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"" + resourceChangedMethod + "\"}\n\n"
 )
 
 type statefulCatalogKey struct {
@@ -25,10 +28,11 @@ type statefulCatalogKey struct {
 }
 
 type statefulCatalogSession struct {
-	session     *mcp.ServerSession
-	account     string
-	initialized chan struct{}
-	lifetime    context.Context
+	session      *mcp.ServerSession
+	account      string
+	initialized  chan struct{}
+	lifetime     context.Context
+	observeLists bool
 }
 
 // Eligibility outlives individual GET requests. It never holds a writer or
@@ -47,7 +51,7 @@ func newStatefulCatalogSessions() statefulCatalogSessions {
 	}
 }
 
-func (s *statefulCatalogSessions) add(session *mcp.ServerSession, id incomingIdentity) bool {
+func (s *statefulCatalogSessions) add(session *mcp.ServerSession, id incomingIdentity, observeLists bool) bool {
 	key := statefulCatalogKey{session.ID(), id.binding()}
 	if key.sessionID == "" {
 		return false
@@ -67,7 +71,7 @@ func (s *statefulCatalogSessions) add(session *mcp.ServerSession, id incomingIde
 		return false
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
-	entry := &statefulCatalogSession{session: session, account: id.account, initialized: make(chan struct{}), lifetime: lifetime}
+	entry := &statefulCatalogSession{session: session, account: id.account, initialized: make(chan struct{}), lifetime: lifetime, observeLists: observeLists}
 	s.entries[key] = entry
 	go func() {
 		_ = session.Wait()
@@ -80,6 +84,22 @@ func (s *statefulCatalogSessions) add(session *mcp.ServerSession, id incomingIde
 		}
 	}()
 	return true
+}
+
+func (h *incomingHandler) statefulCatalogListEligibility(ctx context.Context, id incomingIdentity) bool {
+	ctx, cancel := context.WithTimeout(ctx, catalogReadTimeout)
+	defer cancel()
+	access, err := h.resolve(ctx, id)
+	if err != nil {
+		return false
+	}
+	upstreams := 0
+	for _, u := range access.Upstreams {
+		if u.ResourcesAndPrompts {
+			upstreams++
+		}
+	}
+	return upstreams <= statefulCatalogUpstreamsPerGET
 }
 
 func (s *statefulCatalogSessions) markInitialized(key statefulCatalogKey) {
@@ -160,7 +180,30 @@ func (h *incomingHandler) serveStatefulCatalogGET(w http.ResponseWriter, r *http
 				return
 			case <-entry.initialized:
 			}
-			h.watchCatalog(ctx, id, version, previous, writer.keepalive, func() (bool, error) {
+			afterPoll := writer.keepalive
+			if entry.observeLists {
+				var watches polledCatalogWatches
+				for kind := range watches {
+					w := h.newPromptCatalogWatch(ctx, id, polledCatalog(kind))
+					if w == nil {
+						return
+					}
+					watches[kind] = w
+					defer w.close()
+				}
+				var delivered [polledCatalogCount]catalogDelivery
+				senders := polledCatalogSenders{
+					pollPrompts:   func() (bool, error) { return writer.send(statefulPromptCatalogMarker) },
+					pollResources: func() (bool, error) { return writer.send(statefulResourceCatalogMarker) },
+				}
+				afterPoll = func() error {
+					if err := watches.pollStateful(ctx, &delivered, senders); err != nil {
+						return err
+					}
+					return writer.keepalive()
+				}
+			}
+			h.watchCatalog(ctx, id, version, previous, afterPoll, func() (bool, error) {
 				return writer.send(statefulCatalogMarker)
 			})
 		}(initial)
@@ -172,6 +215,67 @@ func (h *incomingHandler) serveStatefulCatalogGET(w http.ResponseWriter, r *http
 		}
 	}()
 	h.stream.ServeHTTP(writer, r.WithContext(ctx))
+}
+
+func (watches polledCatalogWatches) pollStateful(ctx context.Context, delivered *[polledCatalogCount]catalogDelivery, senders polledCatalogSenders) error {
+	w := watches[pollPrompts]
+	read, cancel := context.WithTimeout(ctx, catalogReadTimeout)
+	keys, err := w.source.projection(read, w.id)
+	cancel()
+	if err != nil {
+		return err
+	}
+	if len(keys) > statefulCatalogUpstreamsPerGET {
+		w.poller.mu.Lock()
+		watches.releaseLocked()
+		w.poller.mu.Unlock()
+		return nil
+	}
+	var projections [polledCatalogCount][]promptPollKey
+	for kind, watch := range watches {
+		projections[kind] = watch.keysForKind(keys)
+	}
+	if err := watches.retainStateful(projections); err != nil {
+		if errors.Is(err, errPromptPollUnavailable) || errors.Is(err, errPromptPollRebinding) {
+			return ctx.Err()
+		}
+		return err
+	}
+	for kind, watch := range watches {
+		candidate, complete, err := watch.readCandidate(projections[kind], statefulCatalogEnvelopes)
+		err = watch.sendCandidate(ctx, candidate, complete, err, &delivered[kind], senders[kind])
+		if err != nil && !errors.Is(err, errFeatureListLimit) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (watches polledCatalogWatches) retainStateful(projections [polledCatalogCount][]promptPollKey) error {
+	p := watches[pollPrompts].poller
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for kind, watch := range watches {
+		watch.releaseOutsideLocked(projections[kind])
+	}
+	now := time.Now()
+	p.prune(now)
+	// No worker can take a newly retained key until the whole group is
+	// present. Roll failed acquisitions back before unlocking.
+	for kind, watch := range watches {
+		if err := watch.retainLocked(projections[kind]); err != nil {
+			watches.releaseLocked()
+			p.prune(now)
+			return err
+		}
+	}
+	return nil
+}
+
+func (watches polledCatalogWatches) releaseLocked() {
+	for _, w := range watches {
+		w.closeLocked()
+	}
 }
 
 func catalogGETSnapshot(access Access) Access {

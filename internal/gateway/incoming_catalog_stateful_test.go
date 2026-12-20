@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,12 +43,19 @@ func statefulCatalogTestPost(t *testing.T, endpoint, bearer, session, message st
 
 func statefulCatalogTestSession(t *testing.T, endpoint, bearer string, wantCapability bool) string {
 	t.Helper()
+	return statefulCatalogTestCapabilities(t, endpoint, bearer, wantCapability, wantCapability)
+}
+
+func statefulCatalogTestCapabilities(t *testing.T, endpoint, bearer string, tools, lists bool) string {
+	t.Helper()
 	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`
 	response, raw := statefulCatalogTestPost(t, endpoint, bearer, "", body)
 	session := response.Header.Get("Mcp-Session-Id")
 	if response.StatusCode != http.StatusOK || session == "" ||
-		strings.Contains(raw, `"tools":{"listChanged":true}`) != wantCapability {
-		t.Fatalf("unexpected initialize response: HTTP %d, capability wanted %t, body %s", response.StatusCode, wantCapability, raw)
+		strings.Contains(raw, `"tools":{"listChanged":true}`) != tools ||
+		strings.Contains(raw, `"prompts":{"listChanged":true}`) != lists ||
+		strings.Contains(raw, `"resources":{"listChanged":true}`) != lists {
+		t.Fatalf("unexpected initialize response: HTTP %d, tools %t, lists %t, body %s", response.StatusCode, tools, lists, raw)
 	}
 	return session
 }
@@ -99,8 +107,19 @@ func openStatefulCatalogTestStream(t *testing.T, endpoint, bearer, session strin
 
 func statefulCatalogTestEvent(s *catalogTestStream) {
 	s.t.Helper()
+	statefulCatalogTestMethod(s, catalogChangedMethod)
+}
+
+func statefulCatalogTestInitialLists(s *catalogTestStream) {
+	s.t.Helper()
+	statefulCatalogTestMethod(s, promptChangedMethod)
+	statefulCatalogTestMethod(s, resourceChangedMethod)
+}
+
+func statefulCatalogTestMethod(s *catalogTestStream, method string) {
+	s.t.Helper()
 	frame := s.data()
-	if frame.Method != catalogChangedMethod || len(frame.ID) != 0 || len(frame.Params) != 0 ||
+	if frame.Method != method || len(frame.ID) != 0 || len(frame.Params) != 0 ||
 		len(frame.Result) != 0 || len(frame.Error) != 0 {
 		s.t.Fatalf("unexpected standalone notification: %+v", frame)
 	}
@@ -193,6 +212,7 @@ func TestIncomingCatalogStatefulWire(t *testing.T) {
 	}
 	statefulCatalogTestInitialize(t, endpoint, bearer, session)
 	statefulCatalogTestEvent(early)
+	statefulCatalogTestInitialLists(early)
 	early.quiet()
 	f.setCatalog(catalogTestToolA)
 	statefulCatalogTestEvent(early)
@@ -205,6 +225,7 @@ func TestIncomingCatalogStatefulWire(t *testing.T) {
 		return h.catalogs.active == 0
 	})
 	reopened := openStatefulCatalogTestStream(t, endpoint, bearer, session)
+	statefulCatalogTestInitialLists(reopened)
 	reopened.quiet()
 	f.setCatalog(catalogTestToolA, catalogTestToolB)
 	statefulCatalogTestEvent(reopened)
@@ -246,6 +267,7 @@ func TestIncomingCatalogStatefulStartupChange(t *testing.T) {
 	f.setCatalog(catalogTestToolB)
 	close(release)
 	statefulCatalogTestEvent(stream)
+	statefulCatalogTestInitialLists(stream)
 	stream.quiet()
 }
 
@@ -390,6 +412,7 @@ func TestIncomingCatalogStatefulConcurrentFrames(t *testing.T) {
 	session := statefulCatalogTestSession(t, endpoint, bearer, true)
 	statefulCatalogTestInitialize(t, endpoint, bearer, session)
 	watch := openStatefulCatalogTestStream(t, endpoint, bearer, session)
+	statefulCatalogTestInitialLists(watch)
 	watch.quiet()
 	// A second session with the same credential has a separate HTTP response.
 	other := statefulCatalogTestSession(t, endpoint, bearer, true)
@@ -536,6 +559,7 @@ func TestIncomingCatalogStatefulConcurrentFrames(t *testing.T) {
 	}
 	statefulCatalogTestInitialize(t, endpoint, bearer, other)
 	statefulCatalogTestEvent(otherWatch)
+	statefulCatalogTestInitialLists(otherWatch)
 	otherWatch.quiet()
 	closeCatalogTestHandler(t, shutdown)
 	statefulCatalogTestEOF(watch)
@@ -590,6 +614,7 @@ func TestIncomingCatalogStatefulActiveAdmission(t *testing.T) {
 		session := statefulCatalogTestSession(t, endpoint, "wire", true)
 		statefulCatalogTestInitialize(t, endpoint, "wire", session)
 		stream := openStatefulCatalogTestStream(t, endpoint, "wire", session)
+		statefulCatalogTestInitialLists(stream)
 		stream.quiet()
 		active = append(active, stream)
 	}
@@ -612,6 +637,7 @@ func TestIncomingCatalogStatefulActiveAdmission(t *testing.T) {
 		return h.catalogs.active == catalogStreamsPerAccount-1
 	})
 	reopened := openStatefulCatalogTestStream(t, endpoint, "wire", overflow)
+	statefulCatalogTestInitialLists(reopened)
 	reopened.quiet()
 	f.setCatalog(catalogTestToolB)
 	statefulCatalogTestEvent(reopened)
@@ -630,7 +656,7 @@ func TestIncomingCatalogStatefulWriteDeadlines(t *testing.T) {
 			endpoint := server.URL + "/mcp"
 			session := statefulCatalogTestSession(t, endpoint, "wire", true)
 			statefulCatalogTestInitialize(t, endpoint, "wire", session)
-			w := &catalogFailWriter{ResponseRecorder: httptest.NewRecorder(), failAt: 3}
+			w := &catalogFailWriter{ResponseRecorder: httptest.NewRecorder(), failAt: 2}
 			if phase == "opening" {
 				w.failAt = 1
 			}
@@ -641,7 +667,7 @@ func TestIncomingCatalogStatefulWriteDeadlines(t *testing.T) {
 				w.blocked = writer
 			}
 			w.onFlush = func(i int) {
-				if i == 2 {
+				if i == 1 {
 					f.setCatalog(catalogTestToolB)
 				}
 			}
@@ -652,7 +678,7 @@ func TestIncomingCatalogStatefulWriteDeadlines(t *testing.T) {
 				t.Fatalf("flush failure retained GET or deadline, flushes=%d", w.flushes)
 			}
 			body := w.Body.String()
-			if strings.Count(body, catalogChangedMethod) != w.failAt/3 {
+			if strings.Count(body, catalogChangedMethod) != w.failAt-1 {
 				t.Fatalf("unexpected marker count before failed flush: %q", body)
 			}
 			if phase == "blocked flush" {
@@ -793,6 +819,7 @@ func TestIncomingCatalogStatefulCore(t *testing.T) {
 				session := statefulCatalogTestSession(t, endpoint, manual.Secret, true)
 				statefulCatalogTestInitialize(t, endpoint, manual.Secret, session)
 				stream := openStatefulCatalogTestStream(t, endpoint, manual.Secret, session)
+				statefulCatalogTestInitialLists(stream)
 				stream.quiet()
 				return stream
 			}
@@ -821,6 +848,415 @@ func TestIncomingCatalogStatefulCore(t *testing.T) {
 			}
 			statefulCatalogTestEOF(common)
 			statefulCatalogTestEOF(link)
+		})
+	}
+}
+
+func TestIncomingCatalogStatefulNetworkLists(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		t.Run(driver, func(t *testing.T) {
+			dsn := filepath.Join(t.TempDir(), "stateful-lists.sqlite")
+			if driver == "postgres" {
+				dsn = catalogTestPostgres(t)
+			}
+			db, err := core.Open(t.Context(), core.Config{Driver: driver, DSN: dsn, Key: make([]byte, 32)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { db.Close() })
+			account, err := db.Register(t.Context(), "owner", "test-password-owner", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			exerciseStatefulNetworkLists(t, db, account.ID)
+		})
+	}
+}
+
+func exerciseStatefulNetworkLists(t *testing.T, db *core.Core, owner string) {
+	ctx := t.Context()
+	if err := db.SetSettings(ctx, owner, core.Settings{
+		Registration: "open", PrivateMode: "selected", AllowedCIDRs: []string{"127.0.0.1/32"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	type listState struct {
+		prompt, template string
+		broken           bool
+	}
+	var current atomic.Pointer[listState]
+	var templateErrors atomic.Int64
+	current.Store(&listState{prompt: "first", template: "first", broken: true})
+	provide := func(read func() *listState) string {
+		source := mcp.NewServer(implementation, &mcp.ServerOptions{
+			Capabilities: &mcp.ServerCapabilities{Resources: &mcp.ResourceCapabilities{}, Prompts: &mcp.PromptCapabilities{}},
+		})
+		source.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				state := read()
+				switch r := req.(type) {
+				case *mcp.ListResourcesRequest:
+					return &mcp.ListResourcesResult{Resources: []*mcp.Resource{{Name: "resource", URI: "file:///resource"}}}, nil
+				case *mcp.ListResourceTemplatesRequest:
+					if state.broken && r.Params.Cursor == "next" {
+						templateErrors.Add(1)
+						return nil, errIncomingFeature
+					}
+					result := &mcp.ListResourceTemplatesResult{ResourceTemplates: []*mcp.ResourceTemplate{{
+						Name: "template", URITemplate: "file:///{id}", Description: state.template,
+					}}}
+					if state.broken {
+						result.NextCursor = "next"
+					}
+					return result, nil
+				case *mcp.ListPromptsRequest:
+					return &mcp.ListPromptsResult{Prompts: []*mcp.Prompt{{Name: "prompt", Description: state.prompt}}}, nil
+				default:
+					return next(ctx, method, req)
+				}
+			}
+		})
+		server := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return source }, &mcp.StreamableHTTPOptions{Stateless: true}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	changing := provide(current.Load)
+	stableState := &listState{prompt: "stable", template: "stable"}
+	stable := provide(func() *listState { return stableState })
+	upstreams := []core.Upstream{
+		featureTestUpstream(t, db, owner, "streamable", changing),
+		featureTestUpstream(t, db, owner, "streamable", stable),
+		featureTestUpstream(t, db, owner, "streamable", stable),
+	}
+	policy := func(width int) core.Policy {
+		allowed := make(map[string]core.Selection)
+		for _, up := range upstreams[:width] {
+			allowed[up.ID] = core.Selection{All: true, ResourcesAndPrompts: true}
+		}
+		return core.Policy{Upstreams: allowed}
+	}
+	grant := incomingGrant(t, db, owner, "token", false, policy(3))
+	setWidth := func(width int) {
+		t.Helper()
+		grant.Policy = policy(width)
+		if _, err := db.SaveGrant(ctx, owner, grant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handler, shutdown := NewManagedMCPHandler(CoreBackend{DB: db}, "")
+	h := handler.(*incomingHandler)
+	h.catalogs.interval = 25 * time.Millisecond
+	h.promptCatalogs.limits.interval = 60 * time.Millisecond
+	h.promptCatalogs.limits.startSpacing = time.Millisecond
+	postEntered, release := make(chan struct{}), make(chan struct{})
+	finishPOST := sync.OnceFunc(func() { close(release) })
+	defer finishPOST()
+	replaceStatefulCatalogTestSDK(h, time.Minute, func(s *mcp.Server) {
+		s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == catalogListenMethod {
+					close(postEntered)
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				}
+				return next(ctx, method, req)
+			}
+		})
+	})
+	server := catalogTestServer(h)
+	t.Cleanup(server.Close)
+	cleanupStatefulCatalogTestHandler(t, shutdown)
+	endpoint, bearer := server.URL+"/mcp", grant.Secret
+	cold := func() bool {
+		h.promptCatalogs.mu.Lock()
+		defer h.promptCatalogs.mu.Unlock()
+		return h.promptCatalogs.poller == nil
+	}
+	toolsOnly := statefulCatalogTestCapabilities(t, endpoint, bearer, true, false)
+	statefulCatalogTestInitialize(t, endpoint, bearer, toolsOnly)
+	old := openStatefulCatalogTestStream(t, endpoint, bearer, toolsOnly)
+	old.quiet()
+	setWidth(2)
+	old.quiet()
+	old.cancel()
+	waitStatefulCatalog(t, func() bool {
+		h.catalogs.mu.Lock()
+		defer h.catalogs.mu.Unlock()
+		return h.catalogs.active == 0
+	})
+	old = openStatefulCatalogTestStream(t, endpoint, bearer, toolsOnly)
+	old.quiet()
+	if !cold() {
+		t.Fatal("tools-only session started network observation after scope shrank")
+	}
+	statefulCatalogTestStatus(t, http.MethodDelete, endpoint, bearer, toolsOnly, nil, 204)
+	statefulCatalogTestEOF(old)
+
+	session := statefulCatalogTestCapabilities(t, endpoint, bearer, true, true)
+	stream := openStatefulCatalogTestStream(t, endpoint, bearer, session)
+	if !cold() {
+		t.Fatal("opening GET started list observation before initialized")
+	}
+	statefulCatalogTestInitialize(t, endpoint, bearer, session)
+	statefulCatalogTestMethod(stream, promptChangedMethod)
+	waitStatefulCatalog(t, func() bool { return templateErrors.Load() > 0 })
+	stream.quiet()
+	if err := db.CatalogFor(ctx, owner, upstreams[0], []json.RawMessage{json.RawMessage(catalogTestToolA)}); err != nil {
+		t.Fatal(err)
+	}
+	statefulCatalogTestEvent(stream)
+	current.Store(&listState{prompt: "new prompt", template: "first", broken: true})
+	statefulCatalogTestMethod(stream, promptChangedMethod)
+	stream.quiet()
+	current.Store(&listState{prompt: "new prompt", template: "first"})
+	statefulCatalogTestMethod(stream, resourceChangedMethod)
+	stream.quiet()
+
+	request := statefulCatalogTestRequest(ctx, http.MethodPost, endpoint, bearer, session)
+	request.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"subscriptions/listen","params":{"notifications":{"resourcesListChanged":true}}}`))
+	request.Header.Set("Accept", "application/json, text/event-stream")
+	request.Header.Set("Content-Type", "application/json")
+	postResult := make(chan string, 1)
+	go func() {
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			postResult <- err.Error()
+			return
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		postResult <- strings.Join([]string{string(body), fmt.Sprint(err)}, " ")
+	}()
+	select {
+	case <-postEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("competing POST did not reach SDK")
+	}
+	current.Store(&listState{prompt: "new prompt", template: "updated"})
+	statefulCatalogTestMethod(stream, resourceChangedMethod)
+	stream.quiet()
+	finishPOST()
+	select {
+	case raw := <-postResult:
+		if !strings.Contains(raw, `"id":9`) || !strings.Contains(raw, `"error"`) || strings.Contains(raw, resourceChangedMethod) {
+			t.Fatal("competing POST did not preserve its own response", raw)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("competing POST did not finish")
+	}
+
+	setWidth(3)
+	h.promptCatalogs.mu.Lock()
+	poller := h.promptCatalogs.poller
+	h.promptCatalogs.mu.Unlock()
+	waitStatefulCatalog(t, func() bool {
+		poller.mu.Lock()
+		defer poller.mu.Unlock()
+		return poller.leases == 0
+	})
+	stream.quiet()
+	response, raw := statefulCatalogTestPost(t, endpoint, bearer, session, `{"jsonrpc":"2.0","id":10,"method":"resources/templates/list"}`)
+	if response.StatusCode != http.StatusOK || strings.Count(raw, `"description":"updated"`) != 1 ||
+		strings.Count(raw, `"description":"stable"`) != 2 {
+		t.Fatal("notification quotas truncated an ordinary RPC", raw)
+	}
+	setWidth(2)
+	stream.quiet()
+	stream.cancel()
+	waitStatefulCatalog(t, func() bool {
+		h.catalogs.mu.Lock()
+		defer h.catalogs.mu.Unlock()
+		return h.catalogs.active == 0
+	})
+	reopened := openStatefulCatalogTestStream(t, endpoint, bearer, session)
+	statefulCatalogTestInitialLists(reopened)
+	statefulCatalogTestStatus(t, http.MethodDelete, endpoint, bearer, session, nil, 204)
+	statefulCatalogTestEOF(reopened)
+}
+
+func TestIncomingCatalogStatefulNetworkQuota(t *testing.T) {
+	for _, rebinding := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rebinding=%t", rebinding), func(t *testing.T) {
+			visible := func(id string) Upstream { return Upstream{ID: id, ResourcesAndPrompts: true} }
+			modernAccess := Access{AccountID: "owner", GrantID: "modern-grant", Upstreams: []Upstream{visible("a"), visible("b"), visible("c")}}
+			statefulAccess := Access{AccountID: "owner", GrantID: "stateful-grant", Upstreams: []Upstream{visible("0"), visible("d")}}
+			if rebinding {
+				rotated := visible("a")
+				rotated.AuthRevision = 1
+				statefulAccess.Upstreams[1] = rotated
+			}
+			handler, shutdown := NewManagedMCPHandler(promptCatalogQueueFixture{"modern": modernAccess, "stateful": statefulAccess}, "")
+			h := handler.(*incomingHandler)
+			h.catalogs.interval = 20 * time.Millisecond
+			h.promptCatalogs.limits.interval = 40 * time.Millisecond
+			h.promptCatalogs.limits.startSpacing = time.Millisecond
+			var statefulStarts atomic.Int32
+			poller := usePromptCatalogTestPoller(h, func(_ context.Context, id incomingIdentity, key promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
+				if id.grant == statefulAccess.GrantID {
+					statefulStarts.Add(1)
+				}
+				if key.target.catalog == pollPrompts {
+					return testPromptCatalogSnapshot(), nil, nil
+				}
+				return testResourceCatalogSnapshot(), nil, nil
+			})
+			server := catalogTestServer(h)
+			t.Cleanup(server.Close)
+			cleanupStatefulCatalogTestHandler(t, shutdown)
+			endpoint := server.URL + "/mcp"
+			modern := openCatalogTestStream(t, endpoint, "modern", "1", promptCatalogTestFilter)
+			modern.ackFilter(promptCatalogTestFilter)
+			session := statefulCatalogTestCapabilities(t, endpoint, "stateful", true, true)
+			statefulCatalogTestInitialize(t, endpoint, "stateful", session)
+			stream := openStatefulCatalogTestStream(t, endpoint, "stateful", session)
+			stream.quiet()
+			poller.mu.Lock()
+			retained := poller.leases
+			poller.mu.Unlock()
+			if retained != 3 || statefulStarts.Load() != 0 {
+				t.Fatal("stateful GET retained or started part of the group under modern demand", retained, statefulStarts.Load())
+			}
+			modern.cancel()
+			statefulCatalogTestInitialLists(stream)
+			stream.quiet()
+			closeCatalogTestHandler(t, shutdown)
+			statefulCatalogTestEOF(stream)
+		})
+	}
+}
+
+func TestIncomingCatalogStatefulListEnvelope(t *testing.T) {
+	// Each result fills the legacy JSON envelope exactly. Using the modern
+	// envelope would mark this complete view over its wire limit.
+	snapshot := catalogPollSnapshot{
+		prompts:   featureListSnapshot{items: 1, bytes: maxResponseSize - len(`{"prompts":[]}`)},
+		resources: featureListSnapshot{items: 1, bytes: maxResponseSize - len(`{"resources":[]}`)},
+		templates: featureListSnapshot{items: 1, bytes: maxResponseSize - len(`{"resourceTemplates":[]}`)},
+	}
+	f := promptCatalogTestGate()
+	handler, shutdown := NewManagedMCPHandler(f, "")
+	h := handler.(*incomingHandler)
+	h.catalogs.interval = 20 * time.Millisecond
+	h.promptCatalogs.limits.startSpacing = time.Millisecond
+	usePromptCatalogTestPoller(h, func(context.Context, incomingIdentity, promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
+		return snapshot, nil, nil
+	})
+	server := catalogTestServer(h)
+	t.Cleanup(server.Close)
+	cleanupStatefulCatalogTestHandler(t, shutdown)
+	endpoint := server.URL + "/mcp"
+	session := statefulCatalogTestCapabilities(t, endpoint, "", true, true)
+	statefulCatalogTestInitialize(t, endpoint, "", session)
+	stream := openStatefulCatalogTestStream(t, endpoint, "", session)
+	statefulCatalogTestInitialLists(stream)
+	stream.quiet()
+
+	const mixed = `{"promptsListChanged":true,"resourcesListChanged":true}`
+	modern := openCatalogTestStream(t, endpoint, "", "7", mixed)
+	frame := modern.data()
+	if string(frame.ID) != "7" || len(frame.Error) == 0 || frame.Method != "" {
+		t.Fatal("modern subscription used the smaller legacy envelope", frame)
+	}
+	closeCatalogTestHandler(t, shutdown)
+	statefulCatalogTestEOF(stream)
+}
+
+func TestIncomingCatalogStatefulNetworkEventConfirmation(t *testing.T) {
+	for _, action := range []string{"rebind", "revoke", "over-limit"} {
+		t.Run(action, func(t *testing.T) {
+			f := promptCatalogTestGate()
+			handler, shutdown := NewManagedMCPHandler(f, "")
+			h := handler.(*incomingHandler)
+			h.catalogs.interval = 20 * time.Millisecond
+			h.promptCatalogs.limits.interval = 100 * time.Millisecond
+			h.promptCatalogs.limits.startSpacing = time.Millisecond
+			var limited atomic.Bool
+			limited.Store(action == "over-limit")
+			poller := usePromptCatalogTestPoller(h, func(_ context.Context, _ incomingIdentity, key promptPollKey) (catalogPollSnapshot, <-chan struct{}, error) {
+				if key.target.catalog == pollPrompts {
+					return testPromptCatalogSnapshot(), nil, nil
+				}
+				if limited.Load() {
+					return catalogPollSnapshot{}, nil, errFeatureListLimit
+				}
+				return testResourceCatalogSnapshot(), nil, nil
+			})
+			server := catalogTestServer(h)
+			t.Cleanup(server.Close)
+			cleanupStatefulCatalogTestHandler(t, shutdown)
+			endpoint := server.URL + "/mcp"
+			session := statefulCatalogTestCapabilities(t, endpoint, "", true, true)
+			statefulCatalogTestInitialize(t, endpoint, "", session)
+			stream := openStatefulCatalogTestStream(t, endpoint, "", session)
+			if action == "over-limit" {
+				statefulCatalogTestMethod(stream, promptChangedMethod)
+				var revision uint64
+				for range 2 {
+					waitStatefulCatalog(t, func() bool {
+						poller.mu.Lock()
+						defer poller.mu.Unlock()
+						for key, entry := range poller.entries {
+							if key.target.catalog == pollResources && entry.state.limited && entry.state.revision > revision {
+								revision = entry.state.revision
+								return true
+							}
+						}
+						return false
+					})
+					stream.quiet()
+				}
+				access := *f.list.Load()
+				access.Upstreams = append([]Upstream(nil), access.Upstreams...)
+				access.Upstreams[0].AllTools = true
+				access.Upstreams[0].Catalog = []json.RawMessage{json.RawMessage(catalogTestToolA)}
+				f.list.Store(&access)
+				statefulCatalogTestEvent(stream)
+				limited.Store(false)
+				statefulCatalogTestMethod(stream, resourceChangedMethod)
+			} else {
+				statefulCatalogTestInitialLists(stream)
+				changed := make(chan struct{})
+				replace := func() {
+					if action == "revoke" {
+						f.deny.Store(true)
+					} else {
+						access := *f.list.Load()
+						access.Upstreams = append([]Upstream(nil), access.Upstreams...)
+						access.Upstreams[0].AuthRevision++
+						f.list.Store(&access)
+					}
+					close(changed)
+				}
+				prepare := func() {
+					poller.mu.Lock()
+					for key, entry := range poller.entries {
+						if key.target.catalog == pollResources {
+							entry.state.revision++
+							entry.state.snapshot.templates.sum[0]++
+						}
+					}
+					poller.mu.Unlock()
+					f.beforeResolve.Store(&replace)
+				}
+				// Skip the tools projection and inject the change on the network
+				// projection immediately before reading the resource candidate.
+				queue := func() { f.beforeResolve.Store(&prepare) }
+				f.beforeResolve.Store(&queue)
+				select {
+				case <-changed:
+				case <-time.After(time.Second):
+					t.Fatal("resource candidate never reached final authorization")
+				}
+				if action == "revoke" {
+					statefulCatalogTestEOF(stream)
+					return
+				}
+				stream.quiet()
+			}
+			closeCatalogTestHandler(t, shutdown)
+			statefulCatalogTestEOF(stream)
 		})
 	}
 }
