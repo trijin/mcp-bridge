@@ -86,7 +86,9 @@ Streamable HTTP 2026-07-28 объявляет `resources.listChanged`. Клие�
 
 ## Изменение содержимого ресурса
 
-Проверено синтетически для Streamable HTTP 2026-07-28 на обеих сторонах с ручными Bearer-токенами на входе и на исходящем подключении. Один URI из полного `resources/list` согласуется в `subscriptions/listen`. Bridge передаёт `notifications/resources/updated` с исходным ID и URI Bridge. Проверены совместная доставка с уведомлениями о списках, изменение прав и сетевого поколения, отмена и завершение потока на SQLite и PostgreSQL. URI только из шаблонов, исходящий OAuth и доставка на старых версиях остаются открытыми по Q012. [T005d3h2](tasks/T005d3h2.md), [Q012](QUESTIONS.md).
+Проверено синтетически для Streamable HTTP 2026-07-28 на обеих сторонах с ручными Bearer-токенами на входе и на исходящем подключении. Один URI из полного `resources/list` согласуется в `subscriptions/listen`. Bridge передаёт `notifications/resources/updated` с исходным ID и URI Bridge. Проверены совместная доставка с уведомлениями о списках, изменение прав и сетевого поколения, отмена и завершение потока на SQLite и PostgreSQL. [T005d3h2](tasks/T005d3h2.md).
+
+Проверена адаптация входящего Streamable HTTP 2026-07-28 к исходящему stateful Streamable HTTP 2025-11-25 с ручными Bearer-токенами и JSON-ответами RPC. Bridge ждёт готовый GET той же сессии до `resources/subscribe`. Проверены отказ GET, закрытие до и после ACK, изменение прав и поколения во время переданного RPC и локальная уборка на SQLite и PostgreSQL. URI только из шаблонов, исходящий OAuth, исходящие SSE POST-ответы для этой подписки, HTTP+SSE и старый входящий протокол остаются открытыми по Q012. [T005d3h3b](tasks/T005d3h3b.md), [Q012](QUESTIONS.md).
 
 ## Предыдущие проверки
 

@@ -188,9 +188,9 @@ Bridge использует сохранённый client ID при повтор
 
 ## Изменение содержимого ресурса
 
-Для Streamable HTTP 2026-07-28 `server/discover` объявляет `resources.subscribe`. Клиент передаёт один URI Bridge из `resources/list` в `notifications.resourceSubscriptions` запроса `subscriptions/listen`. Upstream также должен поддерживать Streamable HTTP 2026-07-28 и подписки, с настройками исходящей авторизации без OAuth. Произвольный конкретный URI, раскрытый из шаблона, допускается только при наличии в `resources/list`.
+Для Streamable HTTP 2026-07-28 `server/discover` объявляет `resources.subscribe`. Клиент передаёт один URI Bridge из `resources/list` в `notifications.resourceSubscriptions` запроса `subscriptions/listen`. Поддерживаются исходящие подписки без OAuth на Streamable HTTP 2026-07-28 и stateful Streamable HTTP 2025-11-25. Для 2025-11-25 требуются отдельный GET SSE той же сессии и JSON-ответы `initialize`, `resources/subscribe` и `resources/unsubscribe`. Произвольный конкретный URI, раскрытый из шаблона, допускается только при наличии в `resources/list`.
 
-Проверяйте в ACK, что Bridge согласовал этот URI. На один URI одного подключения действует одна активная подписка в пределах аккаунта. Если исходящую подписку открыть не удалось, в ACK остаются допущенные уведомления о списках. После `notifications/resources/updated` перечитайте URI через отдельный `resources/read`. При потере исходящего listen Bridge завершает зависимый входящий поток. После нового подтверждения перечитайте ресурс, поскольку пропущенные события не воспроизводятся. [Допуск и проверки](tasks/T005d3h2.md).
+Проверяйте в ACK, что Bridge согласовал этот URI. На один URI одного подключения действует одна активная подписка в пределах аккаунта. Если исходящую подписку открыть не удалось, в ACK остаются допущенные уведомления о списках. После `notifications/resources/updated` перечитайте URI через отдельный `resources/read`. При потере исходящего потока Bridge завершает зависимый входящий listen. После нового подтверждения перечитайте ресурс, поскольку пропущенные события не воспроизводятся. [Прямой допуск](tasks/T005d3h2.md), [адаптация 2025-11-25](tasks/T005d3h3b.md).
 
 ## Фоновые проверки внешних подключений
 

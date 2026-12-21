@@ -140,6 +140,7 @@ type resourceSubscription struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	session      *mcp.ClientSession
+	stateful     *statefulResourcePush
 	push         *resourcePush
 	started      bool
 	endAdmission func()
@@ -201,7 +202,14 @@ func (s *resourceSubscription) binding() resourceSubscriptionBinding {
 }
 
 func (s *resourceSubscription) guard(ctx context.Context, u Upstream) error {
-	if s.ctx.Err() != nil || !u.AuthExpiresAt.IsZero() && !time.Now().Before(u.AuthExpiresAt) {
+	if s.ctx.Err() != nil {
+		return errIncomingDenied
+	}
+	return s.guardScope(ctx, u)
+}
+
+func (s *resourceSubscription) guardScope(ctx context.Context, u Upstream) error {
+	if !u.AuthExpiresAt.IsZero() && !time.Now().Before(u.AuthExpiresAt) {
 		return errIncomingDenied
 	}
 	actual, _, policy, err := s.source.resolve(ctx, s.id, s.upstream.ID, pollResources)
@@ -218,9 +226,21 @@ func (s *resourceSubscription) verify(ctx context.Context) error {
 }
 
 func (s *resourceSubscription) httpClient() *http.Client {
+	return s.resourceHTTPClient(false)
+}
+
+func (s *resourceSubscription) resourceHTTPClient(separateRequests bool) *http.Client {
+	verify := s.verify
+	if separateRequests {
+		verify = func(ctx context.Context) error {
+			read, cancel := context.WithTimeout(ctx, catalogReadTimeout)
+			defer cancel()
+			return s.guardScope(read, s.upstream)
+		}
+	}
 	expected := promptPolicyRules(s.policy)
 	client := HTTPClient(func(ctx context.Context) (NetworkPolicy, error) {
-		if err := s.verify(ctx); err != nil {
+		if err := verify(ctx); err != nil {
 			return NetworkPolicy{}, err
 		}
 		policy, err := s.h.backend.NetworkPolicy(ctx)
@@ -232,8 +252,11 @@ func (s *resourceSubscription) httpClient() *http.Client {
 	})
 	base := client.Transport
 	client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
-		if err := s.verify(r.Context()); err != nil {
+		if err := verify(r.Context()); err != nil {
 			return nil, err
+		}
+		if separateRequests {
+			return base.RoundTrip(r)
 		}
 		ctx, cancel := context.WithCancel(r.Context())
 		stop := context.AfterFunc(s.ctx, cancel)
@@ -263,8 +286,11 @@ func (b resourceResponseBody) Close() error {
 func (s *resourceSubscription) listed(ctx context.Context, client *http.Client) error {
 	read, cancel := context.WithTimeout(ctx, resourcePushOperationTimeout)
 	defer cancel()
-	items, err := s.h.collectFeatureListWith(read, read, s.id, s.upstream,
-		&responseReader{method: resourceFeatureList.method, remaining: promptPollByteLimit, noRedirect: true},
+	responses := &responseReader{method: resourceFeatureList.method, remaining: promptPollByteLimit, noRedirect: true}
+	if s.stateful != nil {
+		responses.protocolVersion = statefulResourcePushVersion
+	}
+	items, err := s.h.collectFeatureListWith(read, read, s.id, s.upstream, responses,
 		resourceFeatureList, promptPollPageLimit, incomingFeatureLimit, client, s.guard)
 	if err != nil || items[s.alias] == nil {
 		return errIncomingDenied
@@ -274,7 +300,8 @@ func (s *resourceSubscription) listed(ctx context.Context, client *http.Client) 
 
 func (s *resourceSubscription) attach(admission context.Context) error {
 	client := s.httpClient()
-	s.push = &resourcePush{uri: s.uri, ack: make(chan struct{}), done: make(chan struct{}), pending: make(chan struct{}, 1)}
+	push := s.newPush()
+	s.push = push
 	mc := mcp.NewClient(implementation, &mcp.ClientOptions{
 		Logger: slog.New(slog.DiscardHandler), Capabilities: &mcp.ClientCapabilities{},
 		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
@@ -282,17 +309,17 @@ func (s *resourceSubscription) attach(admission context.Context) error {
 	mc.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if method == catalogListenMethod {
-				defer close(s.push.done)
+				defer close(push.done)
 			}
 			return next(ctx, method, req)
 		}
 	})
 	discover, stopDiscover := context.WithTimeout(admission, resourcePushOperationTimeout)
 	cs, err := openSessionWithTransport(discover, client, s.upstream, mc,
-		&mcp.ClientSessionOptions{ProtocolVersion: incomingStatelessVersion}, false, nil, s.push)
+		&mcp.ClientSessionOptions{ProtocolVersion: incomingStatelessVersion}, false, nil, push)
 	stopDiscover()
 	if err != nil {
-		return err
+		return s.attachStateful(admission, client)
 	}
 	s.session = cs
 	init := cs.InitializeResult()
@@ -317,6 +344,10 @@ func (s *resourceSubscription) attach(admission context.Context) error {
 		return wait.Err()
 	}
 	return s.confirm(admission)
+}
+
+func (s *resourceSubscription) newPush() *resourcePush {
+	return &resourcePush{uri: s.uri, ack: make(chan struct{}), done: make(chan struct{}), pending: make(chan struct{}, 1)}
 }
 
 func (s *resourceSubscription) confirmAdmission(ctx context.Context) error {
@@ -367,6 +398,19 @@ func (s *resourceSubscription) poll(ctx context.Context, send func() (bool, erro
 
 func (s *resourceSubscription) beginClose() {
 	s.closeOnce.Do(func() {
+		if s.stateful != nil {
+			if s.endAdmission != nil {
+				s.endAdmission()
+			}
+			s.closed = make(chan struct{})
+			go func() {
+				defer close(s.closed)
+				defer s.h.resourceSubscriptions.release(s.binding())
+				defer s.cancel()
+				s.stateful.close(s.session, s.started)
+			}()
+			return
+		}
 		s.cancel()
 		if s.endAdmission != nil {
 			s.endAdmission()

@@ -216,7 +216,16 @@ func connectFeatureSession(ctx context.Context, httpClient *http.Client, u Upstr
 		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
 	})
 	client.AddSendingMiddleware(uncachedCatalogPages)
-	return openSession(ctx, httpClient, u, client, nil, false, responses)
+	var options *mcp.ClientSessionOptions
+	if responses != nil && responses.protocolVersion != "" {
+		options = &mcp.ClientSessionOptions{ProtocolVersion: responses.protocolVersion}
+	}
+	session, err := openSession(ctx, httpClient, u, client, options, false, responses)
+	if err == nil && options != nil && session.InitializeResult().ProtocolVersion != options.ProtocolVersion {
+		_ = session.Close()
+		return nil, errIncomingCapability
+	}
+	return session, err
 }
 
 func featureSupported(cs *mcp.ClientSession, method string) bool {

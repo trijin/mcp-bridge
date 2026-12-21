@@ -130,7 +130,8 @@ func openSessionWithTransport(ctx context.Context, client *http.Client, u Upstre
 		// A decorated SDK connection does not receive its private sessionUpdated
 		// hook. The response reader reads the negotiated legacy version in
 		// initialize and uses it on later HTTP messages. It has no standalone GET.
-		if responses != nil && r.Header.Get("Mcp-Protocol-Version") == "" && r.Method != http.MethodGet {
+		if responses != nil && r.Method != http.MethodGet &&
+			(responses.protocolVersion != "" || r.Header.Get("Mcp-Protocol-Version") == "") {
 			if version := responses.version.Load(); version != nil {
 				r.Header.Set("Mcp-Protocol-Version", *version)
 			}
@@ -194,7 +195,7 @@ func openSessionWithTransport(ctx context.Context, client *http.Client, u Upstre
 			return session, nil
 		}
 		status := lastPOST.Load()
-		if push != nil || u.Transport == "streamable" || (status != 400 && status != 404 && status != 405) {
+		if push != nil || responses != nil && responses.protocolVersion != "" || u.Transport == "streamable" || (status != 400 && status != 404 && status != 405) {
 			return nil, upstreamFailure(err, reportNetworkDenial)
 		}
 	case "sse":
@@ -227,6 +228,7 @@ func Probe(ctx context.Context, c *http.Client, u Upstream) error {
 // decodes JSON numbers as float64. Retain the matching JSON-RPC result before
 // typed decoding to keep exact numeric values and extension fields.
 type responseReader struct {
+	protocolVersion   string
 	method            string
 	additionalMethod  string
 	mu                sync.Mutex
