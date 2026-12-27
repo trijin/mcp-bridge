@@ -141,6 +141,7 @@ type resourceSubscription struct {
 	cancel       context.CancelFunc
 	session      *mcp.ClientSession
 	stateful     *statefulResourcePush
+	legacy       *legacyResourcePush
 	push         *resourcePush
 	started      bool
 	endAdmission func()
@@ -167,7 +168,7 @@ func (h *incomingHandler) attachResourceSubscription(ctx, admission context.Cont
 		return nil
 	}
 	u, uri, err := incomingFeatureUpstream(access, alias, false)
-	if err != nil || u.authOAuth || u.AuthError || u.Transport == "sse" {
+	if err != nil || u.authOAuth || u.AuthError {
 		return nil
 	}
 	policy, err := h.backend.NetworkPolicy(read)
@@ -286,6 +287,9 @@ func (b resourceResponseBody) Close() error {
 func (s *resourceSubscription) listed(ctx context.Context, client *http.Client) error {
 	read, cancel := context.WithTimeout(ctx, resourcePushOperationTimeout)
 	defer cancel()
+	if s.legacy != nil {
+		return s.legacy.listed(read)
+	}
 	responses := &responseReader{method: resourceFeatureList.method, remaining: promptPollByteLimit, noRedirect: true}
 	if s.stateful != nil {
 		responses.protocolVersion = statefulResourcePushVersion
@@ -299,6 +303,9 @@ func (s *resourceSubscription) listed(ctx context.Context, client *http.Client) 
 }
 
 func (s *resourceSubscription) attach(admission context.Context) error {
+	if s.upstream.Transport == "sse" {
+		return s.attachLegacy(admission)
+	}
 	client := s.httpClient()
 	push := s.newPush()
 	s.push = push
@@ -398,7 +405,7 @@ func (s *resourceSubscription) poll(ctx context.Context, send func() (bool, erro
 
 func (s *resourceSubscription) beginClose() {
 	s.closeOnce.Do(func() {
-		if s.stateful != nil {
+		if s.stateful != nil || s.legacy != nil {
 			if s.endAdmission != nil {
 				s.endAdmission()
 			}
@@ -407,7 +414,11 @@ func (s *resourceSubscription) beginClose() {
 				defer close(s.closed)
 				defer s.h.resourceSubscriptions.release(s.binding())
 				defer s.cancel()
-				s.stateful.close(s.session, s.started)
+				if s.legacy != nil {
+					s.legacy.close(s.started)
+				} else {
+					s.stateful.close(s.session, s.started)
+				}
 			}()
 			return
 		}

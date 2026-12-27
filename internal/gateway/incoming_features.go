@@ -515,10 +515,7 @@ func (h *incomingHandler) collectFeatureListWith(ctx, upstreamCtx context.Contex
 	if !featureSupported(cs, responses.method) {
 		return nil, check(ctx, u, false)
 	}
-	items := make(map[string]featureFields)
-	cursors := make(map[string]bool)
-	var cursor *string
-	for len(cursors) < maxPages {
+	return collectFeaturePages(u, spec, maxPages, maxItems, func(cursor *string) (json.RawMessage, error) {
 		if err := check(ctx, u, false); err != nil {
 			return nil, err
 		}
@@ -528,7 +525,22 @@ func (h *incomingHandler) collectFeatureListWith(ctx, upstreamCtx context.Contex
 			}
 			return nil, errIncomingFeature
 		}
-		fields, next, err := featurePage(responses.take())
+		return responses.take(), nil
+	})
+}
+
+func collectFeaturePages(u Upstream, spec featureListSpec, maxPages, maxItems int,
+	fetch func(*string) (json.RawMessage, error),
+) (map[string]featureFields, error) {
+	items := make(map[string]featureFields)
+	cursors := make(map[string]bool)
+	var cursor *string
+	for len(cursors) < maxPages {
+		raw, err := fetch(cursor)
+		if err != nil {
+			return nil, err
+		}
+		fields, next, err := featurePage(raw)
 		if err != nil {
 			return nil, err
 		}

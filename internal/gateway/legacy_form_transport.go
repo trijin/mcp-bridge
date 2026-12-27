@@ -195,6 +195,7 @@ func legacyFormObjectID(data []byte, idField string, allowNotification bool) (js
 
 type legacyFormEvents struct {
 	reader    *bufio.Reader
+	maxSize   int
 	firstLine bool
 	skipLF    bool
 }
@@ -202,6 +203,10 @@ type legacyFormEvents struct {
 // Read one framed SSE event. A CR ends the line immediately, even when the
 // next write carrying its optional LF has yet to arrive.
 func (s *legacyFormEvents) next() (string, []byte, error) {
+	limit := s.maxSize
+	if limit == 0 {
+		limit = maxResponseSize
+	}
 	var line, data []byte
 	var name string
 	size := 0
@@ -215,7 +220,7 @@ func (s *legacyFormEvents) next() (string, []byte, error) {
 			if ch == '\n' {
 				if size > 0 {
 					size++
-					if size > maxResponseSize {
+					if size > limit {
 						return "", nil, errUpstream
 					}
 				}
@@ -223,7 +228,7 @@ func (s *legacyFormEvents) next() (string, []byte, error) {
 			}
 		}
 		size++
-		if size > maxResponseSize {
+		if size > limit {
 			return "", nil, errUpstream
 		}
 		if ch != '\r' && ch != '\n' {
@@ -239,7 +244,7 @@ func (s *legacyFormEvents) next() (string, []byte, error) {
 			if len(data) != 0 {
 				// Reserve the possible trailing LF without blocking dispatch
 				// when a peer frames events with CR alone.
-				if s.skipLF && size == maxResponseSize {
+				if s.skipLF && size == limit {
 					return "", nil, errUpstream
 				}
 				return name, data[:len(data)-1], nil
