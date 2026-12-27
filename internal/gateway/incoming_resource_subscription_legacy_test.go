@@ -23,30 +23,15 @@ func TestIncomingLegacyResourceSubscriptionWire(t *testing.T) {
 	for _, driver := range []string{"sqlite", "postgres"} {
 		t.Run(driver, func(t *testing.T) {
 			for _, scenario := range []string{
-				"early-update", "reject-post", "wrong-id", "stale-version", "unlisted",
+				"early-update", "reject-post", "wrong-id", "unsupported-version", "no-capability", "unlisted",
 				"cross-origin", "redirect", "revoke-before-headers", "revoke-before-endpoint", "revoke-before-202",
 				"revoke-before-result", "generation-during-list", "loss-before-ack", "loss-after-ack",
 			} {
-				t.Run(scenario, func(t *testing.T) {
-					dsn := filepath.Join(t.TempDir(), "resource.sqlite")
-					if driver == "postgres" {
-						dsn = catalogTestPostgres(t)
-					}
-					db, err := core.Open(t.Context(), core.Config{Driver: driver, DSN: dsn, Key: make([]byte, 32)})
-					if err != nil {
-						t.Fatal(err)
-					}
-					t.Cleanup(func() { _ = db.Close() })
-					owner, err := db.Register(t.Context(), "owner", "test-password-owner", "")
-					if err != nil {
-						t.Fatal(err)
-					}
-					rules := core.Settings{Registration: "open", PrivateMode: "selected", AllowedCIDRs: []string{"127.0.0.1/32"}}
-					if err := db.SetSettings(t.Context(), owner.ID, rules); err != nil {
-						t.Fatal(err)
-					}
-					testLegacyResourceSubscription(t, db, owner.ID, rules, scenario)
-				})
+				for _, version := range []string{"2024-11-05", "2025-11-25"} {
+					t.Run(version+"/"+scenario, func(t *testing.T) {
+						testLegacyResourceSubscription(t, driver, version, scenario)
+					})
+				}
 			}
 		})
 	}
@@ -155,8 +140,27 @@ func TestLegacyResourceStopsBeforeDispatch(t *testing.T) {
 	}
 }
 
-func testLegacyResourceSubscription(t *testing.T, db *core.Core, owner string, rules core.Settings, scenario string) {
+func testLegacyResourceSubscription(t *testing.T, driver, version, scenario string) {
 	t.Helper()
+	dsn := filepath.Join(t.TempDir(), "resource.sqlite")
+	if driver == "postgres" {
+		dsn = catalogTestPostgres(t)
+	}
+	db, err := core.Open(t.Context(), core.Config{Driver: driver, DSN: dsn, Key: make([]byte, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	account, err := db.Register(t.Context(), "owner", "test-password-owner", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := account.ID
+	rules := core.Settings{Registration: "open", PrivateMode: "selected", AllowedCIDRs: []string{"127.0.0.1/32"}}
+	if err := db.SetSettings(t.Context(), owner, rules); err != nil {
+		t.Fatal(err)
+	}
+
 	const getPath = "/ресурсы"
 	const postPath = "/вызов"
 	const getQuery = "scope=a%2Fb"
@@ -188,12 +192,15 @@ func testLegacyResourceSubscription(t *testing.T, db *core.Core, owner string, r
 		}
 	}
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer sample-outgoing" || r.Header.Get("Last-Event-Id") != "" {
-			t.Error("unexpected authorization or SSE recovery header")
+		if r.Header.Get("Authorization") != "Bearer sample-outgoing" || r.Header.Get("Last-Event-Id") != "" || r.Header.Get("Mcp-Session-Id") != "" {
+			t.Error("unexpected authorization, session or SSE recovery header")
 			http.Error(w, "bad headers", http.StatusBadRequest)
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == getPath && r.URL.RawQuery == getQuery {
+			if r.Header.Get("Accept") != "text/event-stream" || len(r.Header.Values("Mcp-Protocol-Version")) != 0 {
+				t.Error("unexpected headers on initial SSE GET")
+			}
 			select {
 			case <-getStarted:
 				t.Error("unexpected second GET")
@@ -244,11 +251,19 @@ func testLegacyResourceSubscription(t *testing.T, db *core.Core, owner string, r
 			http.NotFound(w, r)
 			return
 		}
-		posts.Add(1)
+		post := posts.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		call := exactFeatureObject(raw)
 		method, id := call.string("method"), string(call["id"])
 		params := exactFeatureObject(call["params"])
+		versions := r.Header.Values("Mcp-Protocol-Version")
+		if version == "2025-11-25" && method != "initialize" {
+			if len(versions) != 1 || versions[0] != version {
+				t.Errorf("%s protocol header = %q, want %s", method, versions, version)
+			}
+		} else if len(versions) != 0 {
+			t.Errorf("%s carried an unexpected protocol header: %q", method, versions)
+		}
 		if method != "notifications/initialized" {
 			var numericID int32
 			if json.Unmarshal(call["id"], &numericID) != nil || numericID != latestID.Add(1) {
@@ -257,17 +272,21 @@ func testLegacyResourceSubscription(t *testing.T, db *core.Core, owner string, r
 		}
 		switch method {
 		case "initialize":
-			if params.string("protocolVersion") != legacyResourcePushVersion {
-				t.Error("URI adapter proposed wrong version")
+			if post != 1 || params.string("protocolVersion") != "2024-11-05" {
+				t.Error("expected one initialize with version 2024-11-05 before any other POST")
 			}
-			version := legacyResourcePushVersion
-			if scenario == "stale-version" {
-				version = "2025-11-25"
+			negotiated := version
+			if scenario == "unsupported-version" {
+				negotiated = "2025-03-26"
 			}
-			send(r.Context(), response(id, fmt.Sprintf(`{"protocolVersion":%q,"capabilities":{"resources":{"subscribe":true}},"serverInfo":{"name":"fixture","version":"1"}}`, version)))
+			capabilities := `{"resources":{"subscribe":true}}`
+			if scenario == "no-capability" {
+				capabilities = `{"resources":{}}`
+			}
+			send(r.Context(), response(id, fmt.Sprintf(`{"protocolVersion":%q,"capabilities":%s,"serverInfo":{"name":"fixture","version":"1"}}`, negotiated, capabilities)))
 		case "notifications/initialized":
-			if id != "" {
-				t.Error("initialized carried an ID")
+			if post != 2 || id != "" {
+				t.Error("expected exactly one initialized notification as the second POST")
 			}
 		case "resources/list":
 			if scenario == "generation-during-list" {
@@ -374,7 +393,8 @@ func testLegacyResourceSubscription(t *testing.T, db *core.Core, owner string, r
 		await(getEnded, "revoked GET before ready")
 	}
 	allowEndpoint()
-	noSubscribe := scenario == "cross-origin" || scenario == "redirect" || scenario == "stale-version" ||
+	initRefused := scenario == "unsupported-version" || scenario == "no-capability"
+	noSubscribe := scenario == "cross-origin" || scenario == "redirect" || initRefused ||
 		scenario == "unlisted" || scenario == "revoke-before-endpoint" || scenario == "revoke-before-headers" || scenario == "generation-during-list"
 	if !noSubscribe || scenario == "generation-during-list" {
 		var id string
@@ -468,8 +488,15 @@ func testLegacyResourceSubscription(t *testing.T, db *core.Core, owner string, r
 	}
 	cancel()
 	waitStatefulResourceLease(t, h)
-	if noSubscribe && subscribes.Load() != 0 {
-		t.Fatal("subscribe sent to an unsupported endpoint or after a failed list")
+	wantSubscribe := int32(1)
+	if noSubscribe {
+		wantSubscribe = 0
+	}
+	if got := subscribes.Load(); got != wantSubscribe {
+		t.Fatalf("subscribe count %d, want %d", got, wantSubscribe)
+	}
+	if initRefused && posts.Load() != 1 {
+		t.Fatal("sent a POST after failed version or capability negotiation")
 	}
 	if scenario == "generation-during-list" && posts.Load() != 3 {
 		t.Fatal("a new list page was requested after generation changed")

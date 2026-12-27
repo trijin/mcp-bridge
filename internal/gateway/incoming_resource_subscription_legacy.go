@@ -16,7 +16,10 @@ import (
 	"unicode/utf8"
 )
 
-const legacyResourcePushVersion = "2024-11-05"
+const (
+	legacyResourcePushVersion     = "2024-11-05"
+	legacyResourcePushVersion2025 = "2025-11-25"
+)
 
 // HTTP+SSE shares one GET for subscription updates and replies to every POST.
 // The reader keeps processing an outstanding RPC after observation is stopped.
@@ -74,7 +77,16 @@ func (s *resourceSubscription) attachLegacy(admission context.Context) error {
 	}
 	fields := exactFeatureObject(init)
 	resources := exactFeatureObject(exactFeatureObject(fields["capabilities"])["resources"])
-	if fields.string("protocolVersion") != legacyResourcePushVersion || !bytes.Equal(resources["subscribe"], []byte("true")) {
+	if !bytes.Equal(resources["subscribe"], []byte("true")) {
+		return errIncomingCapability
+	}
+	switch fields.string("protocolVersion") {
+	case legacyResourcePushVersion2025:
+		// The GET is already open with its own headers. Only later POSTs
+		// advertise the negotiated HTTP protocol version.
+		p.header.Set("Mcp-Protocol-Version", legacyResourcePushVersion2025)
+	case legacyResourcePushVersion:
+	default:
 		return errIncomingCapability
 	}
 	ctx, stop := context.WithTimeout(admission, resourcePushOperationTimeout)
