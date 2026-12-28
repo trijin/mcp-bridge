@@ -66,7 +66,7 @@ func TestLegacyResourceStopKeepsPendingForWatcher(t *testing.T) {
 }
 
 func TestLegacyResourceStopsBeforeDispatch(t *testing.T) {
-	for _, detect := range []string{"monitor", "connected-guard", "client-cancel"} {
+	for _, detect := range []string{"monitor", "connected-guard", "client-cancel", "cleanup-revoke"} {
 		t.Run(detect, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
@@ -104,11 +104,18 @@ func TestLegacyResourceStopsBeforeDispatch(t *testing.T) {
 				},
 			}}
 			p := &legacyResourcePush{sub: sub, stream: stream, cancel: cancelStream, client: client, endpoint: up.URL, header: make(http.Header)}
+			method := "resources/subscribe"
+			if detect == "cleanup-revoke" {
+				sub.options.allowed = func() bool { return false }
+				p.closing = true
+				p.cleanup = client
+				method = "resources/unsubscribe"
+			}
 			admission, cancelAdmission := context.WithCancel(ctx)
 			defer cancelAdmission()
 			finished := make(chan error, 1)
 			go func() {
-				_, err := p.rpc(admission, "resources/subscribe", map[string]string{"uri": sub.uri})
+				_, err := p.rpc(admission, method, map[string]string{"uri": sub.uri})
 				finished <- err
 			}()
 			select {
@@ -137,6 +144,148 @@ func TestLegacyResourceStopsBeforeDispatch(t *testing.T) {
 				t.Fatal("revocation did not stop pending POST")
 			}
 		})
+	}
+}
+
+func TestLegacyResourceCleanupAfterUnsentMembership(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	frames := make(chan string)
+	getEnded := make(chan struct{})
+	unsubscribeID := make(chan string, 1)
+	var requests atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" {
+			defer close(getEnded)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: endpoint\ndata: /post?session=one\n\n")
+			w.(http.Flusher).Flush()
+			for {
+				select {
+				case frame := <-frames:
+					fmt.Fprintf(w, "event: message\ndata: %s\n\n", frame)
+					w.(http.Flusher).Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+		raw, _ := io.ReadAll(r.Body)
+		call := exactFeatureObject(raw)
+		id := string(call["id"])
+		n := requests.Add(1)
+		if r.Method != http.MethodPost || r.URL.RequestURI() != "/post?session=one" ||
+			exactFeatureObject(call["params"]).string("uri") != resourceSubscriptionFixtureURI {
+			t.Error("unexpected request reached the legacy upstream")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch call.string("method") {
+		case "resources/subscribe":
+			if n != 1 || id != "1" {
+				t.Error("unexpected subscribe sequence")
+			}
+			select {
+			case frames <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{}}`, id):
+			case <-r.Context().Done():
+			}
+		case "resources/unsubscribe":
+			if n != 2 || id != "3" {
+				t.Error("unexpected cleanup sequence")
+			}
+			unsubscribeID <- id
+		default:
+			t.Error("unexpected legacy RPC")
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer up.Close()
+	u := Upstream{ID: "source", URL: up.URL, Transport: "sse", ResourcesAndPrompts: true}
+	backend := &catalogFixture{}
+	backend.list.Store(&Access{AccountID: "owner", GrantID: "grant", Upstreams: []Upstream{u}})
+	h := &incomingHandler{backend: backend}
+	var live atomic.Bool
+	live.Store(true)
+	sub := &resourceSubscription{
+		h: h, source: h.newPromptSnapshotSource(), ctx: ctx, upstream: u,
+		id: incomingIdentity{account: "owner", grant: "grant"}, uri: resourceSubscriptionFixtureURI,
+		options: resourceSubscriptionOptions{statefulInbound: true, allowed: live.Load},
+	}
+	sub.key = sub.source.generation("owner", u, NetworkPolicy{}, pollResources)
+	sub.push = sub.newPush()
+	stream, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+	connected, release := make(chan struct{}), make(chan struct{})
+	releaseDial := sync.OnceFunc(func() { close(release) })
+	defer releaseDial()
+	var holdDial atomic.Bool
+	client := &http.Client{Transport: &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+			if err == nil && holdDial.Swap(false) {
+				close(connected)
+				<-release
+			}
+			return conn, err
+		},
+	}}
+	monitorDone := make(chan struct{})
+	close(monitorDone)
+	p := &legacyResourcePush{
+		sub: sub, stream: stream, cancel: cancelStream, client: client, cleanup: client,
+		header: make(http.Header), monitorDone: monitorDone,
+	}
+	if err := p.open(ctx, up.URL); err != nil {
+		t.Fatal(err)
+	}
+	params := map[string]string{"uri": sub.uri}
+	if _, err := p.rpc(ctx, "resources/subscribe", params); err != nil {
+		t.Fatal(err)
+	}
+	holdDial.Store(true)
+	membership := make(chan error, 1)
+	go func() {
+		_, err := p.rpc(ctx, "resources/list", nil)
+		membership <- err
+	}()
+	select {
+	case <-connected:
+	case <-ctx.Done():
+		t.Fatal("membership did not connect")
+	}
+	live.Store(false)
+	releaseDial()
+	select {
+	case err := <-membership:
+		if err == nil || requests.Load() != 1 || stream.Err() != nil {
+			t.Fatal("unforwarded membership closed the GET or reached upstream")
+		}
+	case <-ctx.Done():
+		t.Fatal("membership did not stop")
+	}
+	closed := make(chan struct{})
+	go func() {
+		p.close(true)
+		close(closed)
+	}()
+	select {
+	case id := <-unsubscribeID:
+		select {
+		case frames <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{}}`, id):
+		case <-ctx.Done():
+			t.Fatal("shared GET did not consume the cleanup reply")
+		}
+	case <-ctx.Done():
+		t.Fatal("upstream did not receive cleanup")
+	}
+	select {
+	case <-closed:
+		if requests.Load() != 2 {
+			t.Fatal("cleanup POST was repeated")
+		}
+	case <-ctx.Done():
+		t.Fatal("shared GET remained open after cleanup")
 	}
 }
 

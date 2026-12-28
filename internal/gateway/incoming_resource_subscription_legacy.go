@@ -24,11 +24,12 @@ const (
 // HTTP+SSE shares one GET for subscription updates and replies to every POST.
 // The reader keeps processing an outstanding RPC after observation is stopped.
 type legacyResourcePush struct {
-	sub    *resourceSubscription
-	client *http.Client
-	header http.Header
-	stream context.Context
-	cancel context.CancelFunc
+	sub     *resourceSubscription
+	client  *http.Client
+	cleanup *http.Client
+	header  http.Header
+	stream  context.Context
+	cancel  context.CancelFunc
 
 	endpoint    string
 	readerDone  chan struct{}
@@ -36,6 +37,7 @@ type legacyResourcePush struct {
 
 	mu       sync.Mutex
 	stopped  bool
+	closing  bool
 	updates  bool
 	nextID   uint64
 	inFlight *legacyResourceCall
@@ -48,6 +50,7 @@ type legacyResourceCall struct {
 	cancel     context.CancelFunc
 	dispatched bool
 	received   bool
+	cleanup    bool
 	reply      chan featureFields
 }
 
@@ -61,6 +64,9 @@ func (s *resourceSubscription) attachLegacy(admission context.Context) error {
 	p := &legacyResourcePush{
 		sub: s, client: s.resourceHTTPClient(true), header: header,
 		stream: stream, cancel: cancel, monitorDone: make(chan struct{}),
+	}
+	if s.options.statefulInbound {
+		p.cleanup = s.resourceHTTPClientWithScope(true, s.guardAccess)
 	}
 	s.legacy = p
 	go p.monitor()
@@ -162,7 +168,9 @@ func (p *legacyResourcePush) monitor() {
 			return
 		case <-tick.C:
 			ctx, cancel := context.WithTimeout(p.stream, catalogReadTimeout)
-			err := p.sub.guardScope(ctx, p.sub.upstream)
+			// The local lease may end before its close handler unsubscribes.
+			// Revoked access still shuts down observation immediately.
+			err := p.sub.guardAccess(ctx, p.sub.upstream)
 			cancel()
 			if err != nil {
 				p.stop()
@@ -191,6 +199,9 @@ func (p *legacyResourcePush) stop() {
 }
 
 func (p *legacyResourcePush) close(started bool) {
+	p.mu.Lock()
+	p.closing = true
+	p.mu.Unlock()
 	if started && !p.sub.push.ended() {
 		ctx, cancel := context.WithTimeout(context.Background(), catalogWriteTimeout)
 		_, _ = p.rpc(ctx, "resources/unsubscribe", map[string]string{"uri": p.sub.uri})
@@ -211,14 +222,14 @@ func (p *legacyResourcePush) rpc(ctx context.Context, method string, params any)
 	wait, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	defer cancel()
 	p.mu.Lock()
-	if ctx.Err() != nil || p.stopped || p.inFlight != nil {
+	if ctx.Err() != nil || p.stopped || p.inFlight != nil || p.closing != (method == "resources/unsubscribe") {
 		p.mu.Unlock()
 		return nil, errUpstream
 	}
 	p.nextID++
 	call := &legacyResourceCall{
 		id: strconv.AppendUint(nil, p.nextID, 10), method: method,
-		admission: ctx, cancel: cancel, reply: make(chan featureFields, 1),
+		admission: ctx, cancel: cancel, reply: make(chan featureFields, 1), cleanup: p.closing && p.cleanup != nil,
 	}
 	p.inFlight = call
 	p.mu.Unlock()
@@ -239,7 +250,9 @@ func (p *legacyResourcePush) rpc(ctx context.Context, method string, params any)
 		}
 	}()
 	if err := p.post(wait, cancel, method, call, params); err != nil {
-		p.stop()
+		if !p.localStopBeforeMembershipDispatch(call) {
+			p.stop()
+		}
 		return nil, err
 	}
 	select {
@@ -252,6 +265,17 @@ func (p *legacyResourcePush) rpc(ctx context.Context, method string, params any)
 	}
 	p.stop()
 	return nil, errUpstream
+}
+
+func (p *legacyResourcePush) localStopBeforeMembershipDispatch(call *legacyResourceCall) bool {
+	if call.method != "resources/list" || p.cleanup == nil || p.sub.options.allowed == nil || p.sub.options.allowed() {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// No request needs a reply. Leave the live GET for close to check
+	// current access and, if permitted, correlate its own unsubscribe.
+	return p.updates && !p.stopped && !call.dispatched
 }
 
 func (p *legacyResourcePush) post(ctx context.Context, cancel context.CancelFunc, method string, pending *legacyResourceCall, params any) error {
@@ -282,7 +306,11 @@ func (p *legacyResourcePush) post(ctx context.Context, cancel context.CancelFunc
 	req.GetBody = nil
 	req.Header = p.header.Clone()
 	req.Header.Set("Content-Type", "application/json")
-	res, err := p.client.Do(req)
+	client := p.client
+	if pending != nil && pending.cleanup {
+		client = p.cleanup
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -306,11 +334,17 @@ func (p *legacyResourcePush) dispatchContext(ctx context.Context, cancel context
 
 func (p *legacyResourcePush) dispatch(ctx context.Context, pending *legacyResourceCall) bool {
 	verify, cancel := context.WithTimeout(ctx, catalogReadTimeout)
-	err := p.sub.guardScope(verify, p.sub.upstream)
+	scope := p.sub.guardScope
+	if pending != nil && pending.cleanup {
+		scope = p.sub.guardAccess
+	}
+	err := scope(verify, p.sub.upstream)
 	cancel()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err != nil || ctx.Err() != nil || p.stopped || pending != nil && pending.admission.Err() != nil {
+	if err != nil || ctx.Err() != nil || p.stopped ||
+		p.closing && (pending == nil || pending.method != "resources/unsubscribe") ||
+		pending != nil && (p.inFlight != pending || pending.admission.Err() != nil) {
 		return false
 	}
 	if pending != nil {
@@ -343,7 +377,7 @@ func (p *legacyResourcePush) receive(raw []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if fields["method"] != nil {
-		if !p.stopped && p.updates && !id.IsValid() && fields["result"] == nil && fields["error"] == nil &&
+		if !p.stopped && !p.closing && p.updates && !id.IsValid() && fields["result"] == nil && fields["error"] == nil &&
 			fields.string("method") == resourceUpdatedMethod && exactFeatureObject(fields["params"]).string("uri") == p.sub.uri {
 			p.sub.push.invalidate()
 		}

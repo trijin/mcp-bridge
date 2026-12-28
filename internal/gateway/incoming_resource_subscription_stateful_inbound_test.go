@@ -22,7 +22,7 @@ func TestStatefulResourceMethodsStatefulUpstreamWire(t *testing.T) {
 		t.Run(driver, func(t *testing.T) {
 			for _, scenario := range []string{
 				"unsubscribe", "delete", "revoke", "revoke-during-post", "outgoing-get-loss",
-				"wrong-id", "post-sse", "missing", "explicit-sse",
+				"wrong-id", "post-sse", "missing",
 			} {
 				t.Run(scenario, func(t *testing.T) { testStatefulMethodsStatefulUpstream(t, driver, scenario) })
 			}
@@ -122,7 +122,7 @@ func testStatefulMethodsStatefulUpstream(t *testing.T, driver, scenario string) 
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 
-	var requests, discovers, initializations, subscribed, unsubscribed, deleted, secondPages atomic.Int32
+	var discovers, initializations, subscribed, unsubscribed, deleted, secondPages atomic.Int32
 	var getSession atomic.Pointer[string]
 	getEnded, breakGET := make(chan struct{}), make(chan struct{})
 	disconnect := sync.OnceFunc(func() { close(breakGET) })
@@ -134,7 +134,6 @@ func testStatefulMethodsStatefulUpstream(t *testing.T, driver, scenario string) 
 	defer releasePost()
 
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
 		if r.URL.EscapedPath() != "/%D1%80%D0%B5%D1%81%D1%83%D1%80%D1%81%D1%8B" || r.URL.RawQuery != "scope=a%2Fb" ||
 			r.Header.Get("Authorization") != "Bearer sample-outgoing" || r.Header.Get("Last-Event-Id") != "" {
 			t.Error("unexpected endpoint or headers")
@@ -260,11 +259,7 @@ func testStatefulMethodsStatefulUpstream(t *testing.T, driver, scenario string) 
 	t.Cleanup(disconnect)
 	t.Cleanup(releasePost)
 
-	transport := "streamable"
-	if scenario == "explicit-sse" {
-		transport = "sse"
-	}
-	u := featureTestUpstream(t, db, owner.ID, transport, up.URL+"/ресурсы?scope=a%2Fb")
+	u := featureTestUpstream(t, db, owner.ID, "streamable", up.URL+"/ресурсы?scope=a%2Fb")
 	policy := core.Policy{Upstreams: map[string]core.Selection{u.ID: {ResourcesAndPrompts: true}}}
 	// Keep the ordinary implicit list poller outside this fixture. The three
 	// allowed upstreams leave the URI subscription and tools watcher enabled.
@@ -348,7 +343,7 @@ func testStatefulMethodsStatefulUpstream(t *testing.T, driver, scenario string) 
 			t.Fatal(err)
 		}
 	}
-	skipped := scenario == "missing" || scenario == "explicit-sse"
+	skipped := scenario == "missing"
 	if !skipped {
 		select {
 		case id := <-subscribeID:
@@ -445,16 +440,12 @@ func testStatefulMethodsStatefulUpstream(t *testing.T, driver, scenario string) 
 			t.Fatalf("cleanup after GET loss unsubscribe=%d DELETE=%d", unsubscribed.Load(), deleted.Load())
 		}
 		stream.quiet()
-	case "explicit-sse":
-		if requests.Load() != 0 {
-			t.Fatal("explicit HTTP+SSE reached the URI transport")
-		}
 	case "missing":
 		if subscribed.Load() != 0 || secondPages.Load() == 0 {
 			t.Fatal("URI passed an empty complete catalog")
 		}
 	}
-	if scenario != "explicit-sse" && (discovers.Load() == 0 || initializations.Load() == 0 || getSession.Load() == nil) {
+	if discovers.Load() == 0 || initializations.Load() == 0 || getSession.Load() == nil {
 		t.Fatal("the stateful fallback did not run")
 	}
 }

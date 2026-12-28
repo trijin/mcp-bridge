@@ -158,9 +158,9 @@ type resourceSubscription struct {
 }
 
 type resourceSubscriptionOptions struct {
-	streamableOnly bool
-	allowed        func() bool
-	update         func()
+	statefulInbound bool
+	allowed         func() bool
+	update          func()
 }
 
 func requireResourceSubscription(ctx context.Context, uri string) error {
@@ -186,7 +186,7 @@ func (h *incomingHandler) openResourceSubscription(ctx, admission context.Contex
 		return nil
 	}
 	u, uri, err := incomingFeatureUpstream(access, alias, false)
-	if err != nil || u.authOAuth || u.AuthError || options.streamableOnly && u.Transport == "sse" {
+	if err != nil || u.authOAuth || u.AuthError {
 		return nil
 	}
 	policy, err := h.backend.NetworkPolicy(read)
@@ -281,11 +281,13 @@ func (s *resourceSubscription) resourceHTTPClientWithScope(separateRequests bool
 		return policy, nil
 	})
 	base := client.Transport
+	// The legacy adapter already admits its own requests after TCP/TLS.
+	checkDispatch := s.options.statefulInbound && s.upstream.Transport != "sse"
 	client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
 		if err := verify(r.Context()); err != nil {
 			return nil, err
 		}
-		if separateRequests && !s.options.streamableOnly {
+		if separateRequests && !checkDispatch {
 			return base.RoundTrip(r)
 		}
 		ctx, cancel := context.WithCancel(r.Context())
@@ -293,7 +295,7 @@ func (s *resourceSubscription) resourceHTTPClientWithScope(separateRequests bool
 		if !separateRequests {
 			stop = context.AfterFunc(s.ctx, cancel)
 		}
-		if s.options.streamableOnly {
+		if checkDispatch {
 			ctx = resourceDispatchContext(ctx, cancel, verify)
 		}
 		closeRequest := func() {
@@ -344,7 +346,7 @@ func (s *resourceSubscription) listed(ctx context.Context, client *http.Client) 
 	responses := &responseReader{method: resourceFeatureList.method, remaining: promptPollByteLimit, noRedirect: true}
 	if s.stateful != nil {
 		responses.protocolVersion = statefulResourcePushVersion
-	} else if s.options.streamableOnly {
+	} else if s.options.statefulInbound {
 		responses.protocolVersion = incomingStatelessVersion
 	}
 	items, err := s.h.collectFeatureListWith(read, read, s.id, s.upstream, responses,
