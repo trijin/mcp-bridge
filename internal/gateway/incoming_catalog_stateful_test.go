@@ -51,10 +51,21 @@ func statefulCatalogTestCapabilities(t *testing.T, endpoint, bearer string, tool
 	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`
 	response, raw := statefulCatalogTestPost(t, endpoint, bearer, "", body)
 	session := response.Header.Get("Mcp-Session-Id")
+	var init mcp.InitializeResult
+	for _, line := range strings.Split(raw, "\n") {
+		if data, ok := strings.CutPrefix(line, "data: "); ok && data != "" {
+			fields := exactFeatureObject([]byte(data))
+			if err := json.Unmarshal(fields["result"], &init); err != nil {
+				t.Fatal("invalid initialize result", err)
+			}
+		}
+	}
 	if response.StatusCode != http.StatusOK || session == "" ||
-		strings.Contains(raw, `"tools":{"listChanged":true}`) != tools ||
-		strings.Contains(raw, `"prompts":{"listChanged":true}`) != lists ||
-		strings.Contains(raw, `"resources":{"listChanged":true}`) != lists {
+		init.ProtocolVersion != incomingStatefulCompletionVersion || init.Capabilities == nil ||
+		init.Capabilities.Tools == nil || init.Capabilities.Tools.ListChanged != tools ||
+		init.Capabilities.Prompts == nil || init.Capabilities.Prompts.ListChanged != lists ||
+		init.Capabilities.Resources == nil || init.Capabilities.Resources.ListChanged != lists ||
+		init.Capabilities.Resources.Subscribe != tools {
 		t.Fatalf("unexpected initialize response: HTTP %d, tools %t, lists %t, body %s", response.StatusCode, tools, lists, raw)
 	}
 	return session

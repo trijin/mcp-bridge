@@ -190,7 +190,11 @@ func (h *incomingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	default:
 		r.Header.Set("Authorization", "Bearer resolved")
-		h.serveStatefulCatalogGET(w, r, id, a)
+		if version == incomingStatefulCompletionVersion && r.Method == http.MethodPost && r.Header.Get("Mcp-Session-Id") != "" {
+			h.serveStatefulResourcePOST(w, r)
+		} else {
+			h.serveStatefulCatalogGET(w, r, id, a)
+		}
 	}
 }
 
@@ -339,6 +343,7 @@ func (h *incomingHandler) server(id incomingIdentity, modern *modernToolForm, va
 						init.Capabilities.Tools.ListChanged = admitted
 						init.Capabilities.Prompts.ListChanged = admitted && observeLists
 						init.Capabilities.Resources.ListChanged = admitted && observeLists
+						init.Capabilities.Resources.Subscribe = admitted
 					}
 					if legacyCatalog != nil {
 						observeLists := legacyCatalog.canAnnounce(version) && h.implicitCatalogListEligibility(ctx, id)
@@ -355,6 +360,16 @@ func (h *incomingHandler) server(id incomingIdentity, modern *modernToolForm, va
 				return result, err
 			}
 			switch r := req.(type) {
+			case *mcp.SubscribeRequest:
+				if actual := negotiated.Load(); completion == statefulCompletion && actual != nil && *actual == incomingStatefulCompletionVersion && r.Params != nil {
+					return h.statefulResourceRPC(ctx, id, statefulResourceSubscribe, r.Params.URI, r)
+				}
+				return next(ctx, method, req)
+			case *mcp.UnsubscribeRequest:
+				if actual := negotiated.Load(); completion == statefulCompletion && actual != nil && *actual == incomingStatefulCompletionVersion && r.Params != nil {
+					return h.statefulResourceRPC(ctx, id, statefulResourceUnsubscribe, r.Params.URI, r)
+				}
+				return next(ctx, method, req)
 			case *mcp.ListToolsRequest:
 				a, err := h.resolve(ctx, id)
 				if err != nil {

@@ -26,8 +26,12 @@ func captureStatefulCompletion(r *http.Request, token *auth.TokenInfo) {
 		versions[0] != incomingStatefulCompletionVersion || r.Header.Get("Mcp-Session-Id") == "" {
 		return
 	}
-	body := &statefulCompletionBody{ReadCloser: r.Body}
+	resourcePost, _ := r.Context().Value(statefulResourcePostKey{}).(*statefulResourcePost)
+	body := &statefulCompletionBody{ReadCloser: r.Body, resourcePost: resourcePost}
 	token.Extra = map[string]any{statefulCompletionKey: &body.valid}
+	if resourcePost != nil {
+		token.Extra[statefulResourceExtraKey] = resourcePost
+	}
 	r.Body = body
 }
 
@@ -41,8 +45,9 @@ func statefulCompletionVerdict(extra *mcp.RequestExtra) *bool {
 
 type statefulCompletionBody struct {
 	io.ReadCloser
-	raw   bytes.Buffer
-	valid bool
+	raw          bytes.Buffer
+	valid        bool
+	resourcePost *statefulResourcePost
 }
 
 func (b *statefulCompletionBody) Read(dst []byte) (int, error) {
@@ -55,7 +60,11 @@ func (b *statefulCompletionBody) Read(dst []byte) (int, error) {
 	if err != nil {
 		raw := b.raw.Bytes()
 		b.raw = bytes.Buffer{}
-		if err == io.EOF && isStatefulCompletion(raw) {
+		if err != io.EOF {
+			return n, err
+		}
+		method := statefulPOSTMethod(raw)
+		if method == completionMethod {
 			request := exactFeatureObject(raw)
 			if request == nil {
 				// The SDK may accept a repeated envelope field and echo the
@@ -67,6 +76,11 @@ func (b *statefulCompletionBody) Read(dst []byte) (int, error) {
 			}
 			b.valid = utf8.Valid(raw) && validCompletionParams(request["params"])
 		}
+		if b.resourcePost != nil && (method == statefulResourceSubscribe || method == statefulResourceUnsubscribe) {
+			if !b.resourcePost.capture(method, raw) {
+				return n, errors.New("invalid resource subscription request")
+			}
+		}
 	}
 	return n, err
 }
@@ -74,21 +88,22 @@ func (b *statefulCompletionBody) Read(dst []byte) (int, error) {
 // Discover the exact method without allocating a map of extension fields or
 // copying params for ordinary requests. The strict parse above handles
 // duplicates after the method has been identified.
-func isStatefulCompletion(raw []byte) bool {
+func statefulPOSTMethod(raw []byte) string {
 	// The stdlib scanner bounds nesting before Segmentio walks unknown
 	// values recursively. The SDK still enforces its own lower depth limit.
 	if !json.Valid(raw) {
-		return false
+		return ""
 	}
 	var envelope struct {
 		Method json.RawMessage `json:"method"`
 	}
 	_, err := segmentjson.Parse(raw, &envelope, segmentjson.DontMatchCaseInsensitiveStructFields|segmentjson.DontCopyRawMessage)
 	if err != nil {
-		return false
+		return ""
 	}
 	var method string
-	return json.Unmarshal(envelope.Method, &method) == nil && method == completionMethod
+	_ = json.Unmarshal(envelope.Method, &method)
+	return method
 }
 
 // SDK v1.8.0 decodes numeric IDs through float64 before encoding a response

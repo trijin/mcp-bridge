@@ -103,21 +103,27 @@ func (s *resourceSubscriptions) wait(ctx context.Context) error {
 }
 
 func (s *resourceSubscriptions) start(key resourceSubscriptionTarget) (func(), bool) {
+	return s.startCheck(key, true)
+}
+
+func (s *resourceSubscriptions) startCheck(key resourceSubscriptionTarget, applyCooldown bool) (func(), bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	if s.checking >= resourcePushCheckLimit || s.checks[key.account] || now.Before(s.next) || now.Before(s.targets[key]) {
+	if s.checking >= resourcePushCheckLimit || s.checks[key.account] || now.Before(s.next) || applyCooldown && now.Before(s.targets[key]) {
 		return nil, false
 	}
-	for target, until := range s.targets {
-		if !now.Before(until) {
-			delete(s.targets, target)
+	if applyCooldown {
+		for target, until := range s.targets {
+			if !now.Before(until) {
+				delete(s.targets, target)
+			}
 		}
+		if len(s.targets) >= resourcePushTargets {
+			return nil, false
+		}
+		s.targets[key] = now.Add(s.interval)
 	}
-	if len(s.targets) >= resourcePushTargets {
-		return nil, false
-	}
-	s.targets[key] = now.Add(s.interval)
 	s.next = now.Add(s.spacing)
 	s.checks[key.account] = true
 	s.checking++
@@ -147,6 +153,13 @@ type resourceSubscription struct {
 	endAdmission func()
 	closeOnce    sync.Once
 	closed       chan struct{}
+	options      resourceSubscriptionOptions
+}
+
+type resourceSubscriptionOptions struct {
+	modernOnly bool
+	allowed    func() bool
+	update     func()
 }
 
 func requireResourceSubscription(ctx context.Context, uri string) error {
@@ -158,6 +171,10 @@ func requireResourceSubscription(ctx context.Context, uri string) error {
 }
 
 func (h *incomingHandler) attachResourceSubscription(ctx, admission context.Context, id incomingIdentity, alias string) *resourceSubscription {
+	return h.openResourceSubscription(ctx, admission, id, alias, resourceSubscriptionOptions{})
+}
+
+func (h *incomingHandler) openResourceSubscription(ctx, admission context.Context, id incomingIdentity, alias string, options resourceSubscriptionOptions) *resourceSubscription {
 	if len(alias) > 4096 || admission.Err() != nil {
 		return nil
 	}
@@ -168,7 +185,7 @@ func (h *incomingHandler) attachResourceSubscription(ctx, admission context.Cont
 		return nil
 	}
 	u, uri, err := incomingFeatureUpstream(access, alias, false)
-	if err != nil || u.authOAuth || u.AuthError {
+	if err != nil || u.authOAuth || u.AuthError || options.modernOnly && u.Transport == "sse" {
 		return nil
 	}
 	policy, err := h.backend.NetworkPolicy(read)
@@ -178,7 +195,7 @@ func (h *incomingHandler) attachResourceSubscription(ctx, admission context.Cont
 	lifetime, cancel := context.WithCancel(ctx)
 	sub := &resourceSubscription{
 		h: h, source: h.newPromptSnapshotSource(), id: id, upstream: u, policy: policy,
-		alias: alias, uri: uri, ctx: lifetime, cancel: cancel,
+		alias: alias, uri: uri, ctx: lifetime, cancel: cancel, options: options,
 	}
 	sub.key = sub.source.generation(id.account, u, policy, pollResources)
 	finish, ok := h.resourceSubscriptions.start(sub.target())
@@ -210,7 +227,7 @@ func (s *resourceSubscription) guard(ctx context.Context, u Upstream) error {
 }
 
 func (s *resourceSubscription) guardScope(ctx context.Context, u Upstream) error {
-	if !u.AuthExpiresAt.IsZero() && !time.Now().Before(u.AuthExpiresAt) {
+	if !u.AuthExpiresAt.IsZero() && !time.Now().Before(u.AuthExpiresAt) || s.options.allowed != nil && !s.options.allowed() {
 		return errIncomingDenied
 	}
 	actual, _, policy, err := s.source.resolve(ctx, s.id, s.upstream.ID, pollResources)
@@ -293,6 +310,8 @@ func (s *resourceSubscription) listed(ctx context.Context, client *http.Client) 
 	responses := &responseReader{method: resourceFeatureList.method, remaining: promptPollByteLimit, noRedirect: true}
 	if s.stateful != nil {
 		responses.protocolVersion = statefulResourcePushVersion
+	} else if s.options.modernOnly {
+		responses.protocolVersion = incomingStatelessVersion
 	}
 	items, err := s.h.collectFeatureListWith(read, read, s.id, s.upstream, responses,
 		resourceFeatureList, promptPollPageLimit, incomingFeatureLimit, client, s.guard)
@@ -326,6 +345,9 @@ func (s *resourceSubscription) attach(admission context.Context) error {
 		&mcp.ClientSessionOptions{ProtocolVersion: incomingStatelessVersion}, false, nil, push)
 	stopDiscover()
 	if err != nil {
+		if s.options.modernOnly {
+			return err
+		}
 		return s.attachStateful(admission, client)
 	}
 	s.session = cs
@@ -354,7 +376,7 @@ func (s *resourceSubscription) attach(admission context.Context) error {
 }
 
 func (s *resourceSubscription) newPush() *resourcePush {
-	return &resourcePush{uri: s.uri, ack: make(chan struct{}), done: make(chan struct{}), pending: make(chan struct{}, 1)}
+	return &resourcePush{uri: s.uri, ack: make(chan struct{}), done: make(chan struct{}), pending: make(chan struct{}, 1), update: s.options.update}
 }
 
 func (s *resourceSubscription) confirmAdmission(ctx context.Context) error {
@@ -468,6 +490,7 @@ type resourcePush struct {
 	id        []byte
 	acked     bool
 	terminal  atomic.Bool
+	update    func()
 }
 
 func (p *resourcePush) ended() bool {
@@ -601,6 +624,10 @@ func (p *resourcePush) receive(req *jsonrpc.Request) error {
 }
 
 func (p *resourcePush) invalidate() {
+	if p.update != nil {
+		p.update()
+		return
+	}
 	select {
 	case p.pending <- struct{}{}:
 	default:

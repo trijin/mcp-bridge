@@ -33,10 +33,11 @@ type statefulCatalogSession struct {
 	initialized  chan struct{}
 	lifetime     context.Context
 	observeLists bool
+	resources    statefulResourceSubscriptions
 }
 
-// Eligibility outlives individual GET requests. It never holds a writer or
-// raw credentials. Admission bounds the SDK Wait calls even with no open GET.
+// Eligibility outlives individual GET requests. Admission bounds the SDK
+// Wait calls even with no open GET.
 type statefulCatalogSessions struct {
 	mu      sync.Mutex
 	entries map[statefulCatalogKey]*statefulCatalogSession
@@ -159,9 +160,19 @@ func (h *incomingHandler) serveStatefulCatalogGET(w http.ResponseWriter, r *http
 	stopSession := context.AfterFunc(entry.lifetime, cancel)
 	defer stopSession()
 	writer := &catalogGETWriter{ResponseWriter: w, request: ctx, cancel: cancel}
+	resourceGET := len(r.Header.Values("Mcp-Protocol-Version")) == 1 && r.Header.Get("Mcp-Protocol-Version") == incomingStatefulCompletionVersion
+	if resourceGET {
+		writer.prepareWatch = func() { entry.resources.prepareWriter(writer) }
+	}
 	writer.startWatch = func() <-chan struct{} {
 		if ctx.Err() != nil || !h.catalogs.admit(id.account) {
+			if resourceGET {
+				entry.resources.unregisterWriter(writer)
+			}
 			return nil
+		}
+		if resourceGET {
+			entry.resources.admitWriter(writer)
 		}
 		done := make(chan struct{})
 		go func(snapshot Access) {
@@ -185,6 +196,9 @@ func (h *incomingHandler) serveStatefulCatalogGET(w http.ResponseWriter, r *http
 		return done
 	}
 	defer func() {
+		if resourceGET {
+			entry.resources.unregisterWriter(writer)
+		}
 		if writer.finish() {
 			h.catalogs.release(id.account)
 		}
@@ -310,6 +324,7 @@ type catalogGETWriter struct {
 	http.ResponseWriter
 	request        context.Context
 	cancel         context.CancelFunc
+	prepareWatch   func()
 	startWatch     func() <-chan struct{}
 	legacyEndpoint bool
 
@@ -358,6 +373,11 @@ func (w *catalogGETWriter) Write(data []byte) (int, error) {
 		w.cancel()
 		return 0, err
 	}
+	preamble := w.startWatch != nil && (endpoint || !w.legacyEndpoint && string(data) == statefulCatalogPreamble)
+	if preamble && w.prepareWatch != nil {
+		w.prepareWatch()
+		w.prepareWatch = nil
+	}
 	n, err := w.ResponseWriter.Write(data)
 	if err == nil && n != len(data) {
 		err = io.ErrShortWrite
@@ -368,7 +388,7 @@ func (w *catalogGETWriter) Write(data []byte) (int, error) {
 		return n, err
 	}
 	w.pending = true
-	w.preamble = w.startWatch != nil && (endpoint || !w.legacyEndpoint && string(data) == statefulCatalogPreamble)
+	w.preamble = preamble
 	return n, nil
 }
 
