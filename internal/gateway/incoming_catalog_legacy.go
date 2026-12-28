@@ -14,6 +14,7 @@ type legacyCatalogKey struct{}
 // The SDK's server factory receives the GET request. Keeping this state there
 // gives the resulting server and writer the same lifetime as that request.
 type legacyCatalogObservation struct {
+	resources    legacyResourceState
 	mu           sync.Mutex
 	admitted     bool
 	negotiated   bool
@@ -52,6 +53,7 @@ func (o *legacyCatalogObservation) negotiate(version string, observeLists bool) 
 }
 
 func (o *legacyCatalogObservation) markInitialized() {
+	o.resources.markInitialized()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if !o.initialized {
@@ -85,8 +87,10 @@ func (h *incomingHandler) serveLegacyCatalogGET(handler http.Handler, w http.Res
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	observation := &legacyCatalogObservation{ready: make(chan struct{})}
+	observation.resources.initialized = make(chan struct{})
 	snapshot := catalogGETSnapshot(access)
-	writer := &catalogGETWriter{ResponseWriter: w, request: ctx, cancel: cancel, legacyEndpoint: true}
+	writer := &catalogGETWriter{ResponseWriter: w, request: ctx, cancel: cancel, legacyEndpoint: true, legacyResources: &observation.resources}
+	observation.resources.writer = writer
 	writer.startWatch = func() <-chan struct{} {
 		if ctx.Err() != nil || !h.catalogs.admit(id.account) {
 			return nil

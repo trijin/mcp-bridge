@@ -351,6 +351,7 @@ func (h *incomingHandler) server(id incomingIdentity, modern *modernToolForm, va
 						init.Capabilities.Tools.ListChanged = tools
 						init.Capabilities.Prompts.ListChanged = lists
 						init.Capabilities.Resources.ListChanged = lists
+						init.Capabilities.Resources.Subscribe = legacyCatalog.resources.negotiate(version)
 					}
 					if completion != statelessCompletion && version == incomingStatefulCompletionVersion {
 						init.Capabilities.Completions = &mcp.CompletionCapabilities{}
@@ -361,11 +362,17 @@ func (h *incomingHandler) server(id incomingIdentity, modern *modernToolForm, va
 			}
 			switch r := req.(type) {
 			case *mcp.SubscribeRequest:
+				if legacyCatalog != nil && r.Params != nil {
+					return h.legacyResourceRPC(ctx, id, &legacyCatalog.resources, r.Params.URI, true)
+				}
 				if actual := negotiated.Load(); completion == statefulCompletion && actual != nil && *actual == incomingStatefulCompletionVersion && r.Params != nil {
 					return h.statefulResourceRPC(ctx, id, statefulResourceSubscribe, r.Params.URI, r)
 				}
 				return next(ctx, method, req)
 			case *mcp.UnsubscribeRequest:
+				if legacyCatalog != nil && r.Params != nil {
+					return h.legacyResourceRPC(ctx, id, &legacyCatalog.resources, r.Params.URI, false)
+				}
 				if actual := negotiated.Load(); completion == statefulCompletion && actual != nil && *actual == incomingStatefulCompletionVersion && r.Params != nil {
 					return h.statefulResourceRPC(ctx, id, statefulResourceUnsubscribe, r.Params.URI, r)
 				}

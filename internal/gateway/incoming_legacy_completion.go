@@ -41,7 +41,22 @@ func legacyCompletionMessage(raw []byte) ([]byte, error) {
 	// for ordinary methods, responses and undecodable input pass unchanged.
 	msg, err := jsonrpc.DecodeMessage(raw)
 	call, ok := msg.(*jsonrpc.Request)
-	if err != nil || !ok || call.Method != completionMethod {
+	if err != nil || !ok {
+		return raw, nil
+	}
+	if call.Method == statefulResourceSubscribe || call.Method == statefulResourceUnsubscribe {
+		id, err := legacyFormWireID(raw)
+		fields := exactFeatureObject(raw)
+		params := exactFeatureObject(fields["params"])
+		if err != nil || !id.IsValid() || id != call.ID || fields.string("method") != call.Method ||
+			fields["result"] != nil || fields["error"] != nil || !utf8.Valid(raw) ||
+			completionString(fields["id"]) && !stableCompletionStringID(fields["id"]) ||
+			params.string("uri") == "" || !stableCompletionStringID(params["uri"]) {
+			return nil, errors.New("invalid legacy resource subscription")
+		}
+		return raw, nil
+	}
+	if call.Method != completionMethod {
 		return raw, nil
 	}
 	fields := exactFeatureObject(raw)

@@ -73,15 +73,16 @@ func (s legacyCatalogTestStream) initializeCapabilities(offer, want string, tool
 	s.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":%q,"capabilities":{},"clientInfo":{"name":"wire","version":"1"}}}`, offer))
 	frame := s.data()
 	result := exactFeatureObject(frame.Result)
-	if string(frame.ID) != "1" || result.string("protocolVersion") != want || !legacyCatalogCapabilities(exactFeatureObject(result["capabilities"]), tools, lists) {
+	if string(frame.ID) != "1" || result.string("protocolVersion") != want ||
+		!legacyCatalogCapabilities(exactFeatureObject(result["capabilities"]), tools, lists, supportsLegacyCatalog(want)) {
 		s.t.Fatalf("unexpected initialize result negotiated/capability: %s", frame.Result)
 	}
 }
 
-func legacyCatalogCapabilities(caps featureFields, tools, lists bool) bool {
+func legacyCatalogCapabilities(caps featureFields, tools, lists, subscribe bool) bool {
 	has := func(kind, name string) bool { return string(exactFeatureObject(caps[kind])[name]) == "true" }
 	return has("tools", "listChanged") == tools && has("prompts", "listChanged") == lists &&
-		has("resources", "listChanged") == lists && !has("resources", "subscribe")
+		has("resources", "listChanged") == lists && has("resources", "subscribe") == subscribe
 }
 
 func (s legacyCatalogTestStream) rpc(id, method string) catalogTestFrame {
@@ -309,7 +310,7 @@ func TestIncomingCatalogLegacyQueuedInitialization(t *testing.T) {
 	close(resume)
 	frame := stream.data()
 	caps := exactFeatureObject(exactFeatureObject(frame.Result)["capabilities"])
-	if string(frame.ID) != "1" || !legacyCatalogCapabilities(caps, true, true) {
+	if string(frame.ID) != "1" || !legacyCatalogCapabilities(caps, true, true, true) {
 		t.Fatalf("queued initialize lost catalog admission: %s", frame.Result)
 	}
 	statefulCatalogTestInitialLists(stream.catalogTestStream)

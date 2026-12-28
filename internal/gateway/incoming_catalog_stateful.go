@@ -322,17 +322,19 @@ func catalogGETFingerprint(ctx context.Context, snapshot Access, version string)
 // in-progress SDK Write/Flush pair.
 type catalogGETWriter struct {
 	http.ResponseWriter
-	request        context.Context
-	cancel         context.CancelFunc
-	prepareWatch   func()
-	startWatch     func() <-chan struct{}
-	legacyEndpoint bool
+	request         context.Context
+	cancel          context.CancelFunc
+	prepareWatch    func()
+	startWatch      func() <-chan struct{}
+	legacyEndpoint  bool
+	legacyResources *legacyResourceState
 
-	mu        sync.Mutex
-	sse       bool
-	preamble  bool
-	pending   bool
-	watchDone <-chan struct{}
+	mu           sync.Mutex
+	sse          bool
+	preamble     bool
+	pending      bool
+	watchDone    <-chan struct{}
+	legacyResult *legacyResourceResult
 }
 
 func (w *catalogGETWriter) WriteHeader(status int) {
@@ -348,6 +350,16 @@ func (w *catalogGETWriter) WriteHeader(status int) {
 func (w *catalogGETWriter) Write(data []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	size := len(data)
+	var result *legacyResourceResult
+	if w.legacyResources != nil {
+		var err error
+		data, result, err = w.legacyResources.scrub(data)
+		if err != nil {
+			w.cancel()
+			return 0, err
+		}
+	}
 	// HTTP+SSE's first endpoint frame commits an implicit 200. The SDK
 	// writes it only after Host and route checks and after setting SSE headers.
 	endpoint := w.legacyEndpoint && w.startWatch != nil &&
@@ -355,6 +367,10 @@ func (w *catalogGETWriter) Write(data []byte) (int, error) {
 	if endpoint && w.Header().Get("Content-Type") == "text/event-stream" {
 		w.sse = true
 		w.Header().Set("X-Accel-Buffering", "no")
+	}
+	if !w.sse && result != nil {
+		w.cancel()
+		return 0, errIncomingFeature
 	}
 	if !w.sse {
 		return w.ResponseWriter.Write(data)
@@ -389,7 +405,8 @@ func (w *catalogGETWriter) Write(data []byte) (int, error) {
 	}
 	w.pending = true
 	w.preamble = preamble
-	return n, nil
+	w.legacyResult = result
+	return size, nil
 }
 
 func (w *catalogGETWriter) FlushError() error {
@@ -415,7 +432,14 @@ func (w *catalogGETWriter) FlushError() error {
 		w.cancel()
 		return err
 	}
+	if w.legacyResult != nil {
+		w.legacyResources.flushed(w.legacyResult)
+		w.legacyResult = nil
+	}
 	if w.preamble {
+		if w.legacyResources != nil {
+			w.legacyResources.markHTTPReady()
+		}
 		w.watchDone = w.startWatch()
 		w.startWatch = nil
 		w.preamble = false
