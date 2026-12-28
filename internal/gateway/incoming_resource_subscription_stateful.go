@@ -26,6 +26,7 @@ type statefulResourcePush struct {
 	connect   context.Context
 	endpoint  string
 	admission context.Context
+	cleanup   http.RoundTripper
 
 	mu              sync.Mutex
 	session         string
@@ -61,6 +62,12 @@ func (s *resourceSubscription) attachStateful(admission context.Context, lists *
 		finish()
 	})
 	state := &statefulResourcePush{sub: s, client: s.resourceHTTPClient(true), header: headers, connect: ctx, endpoint: endpoint.String(), admission: monitor}
+	if s.options.allowed != nil {
+		// Only validated teardown calls use this transport. The SDK can
+		// initiate DELETE on GET failure before the local watcher closes.
+		// Access and network checks still run for the request and its dial.
+		state.cleanup = s.resourceHTTPClientWithScope(true, s.guardAccess).Transport
+	}
 	s.stateful = state
 	client := *state.client
 	client.Transport = state
@@ -184,8 +191,12 @@ func (s *statefulResourcePush) RoundTrip(req *http.Request) (*http.Response, err
 		return s.get(req.Clone(ctx), cancel)
 	case req.Method == http.MethodDelete && !s.deleteSent:
 		s.deleteSent = true
+		transport := s.client.Transport
+		if s.cleanup != nil {
+			transport = s.cleanup
+		}
 		s.mu.Unlock()
-		return s.client.Transport.RoundTrip(req)
+		return transport.RoundTrip(req)
 	default:
 		s.mu.Unlock()
 		return nil, errUpstream
@@ -238,7 +249,11 @@ func (s *statefulResourcePush) post(req *http.Request) (*http.Response, error) {
 		return nil, errUpstream
 	}
 	req.Body = io.NopCloser(bytes.NewReader(raw))
-	res, err := s.client.Transport.RoundTrip(req)
+	transport := s.client.Transport
+	if method == "resources/unsubscribe" && s.cleanup != nil {
+		transport = s.cleanup
+	}
+	res, err := transport.RoundTrip(req)
 	if err != nil {
 		return nil, err
 	}

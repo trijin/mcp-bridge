@@ -333,9 +333,9 @@ func (h *incomingHandler) subscribeStatefulResource(post *statefulResourcePost, 
 	admission, cancel := context.WithTimeout(post.request, resourcePushOperationTimeout)
 	defer cancel()
 	sub := h.openResourceSubscription(context.WithoutCancel(entry.lifetime), admission, id, uri, resourceSubscriptionOptions{
-		modernOnly: true,
-		allowed:    func() bool { return h.catalogs.lifetime.Err() == nil && lease.allowed() },
-		update:     lease.invalidate,
+		streamableOnly: true,
+		allowed:        func() bool { return h.catalogs.lifetime.Err() == nil && lease.allowed() },
+		update:         lease.invalidate,
 	})
 	if sub == nil {
 		lease.stop()

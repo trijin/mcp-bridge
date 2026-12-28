@@ -122,7 +122,7 @@ func testStatefulResourceMethods(t *testing.T, driver, scenario string) {
 	readStarted, readReady := make(chan struct{}), make(chan struct{})
 	releaseRead := sync.OnceFunc(func() { close(readReady) })
 	defer releaseRead()
-	var starts, stops, oldCalls atomic.Int32
+	var starts, stops, unexpectedCalls atomic.Int32
 	var removed atomic.Bool
 	upstream := mcp.NewServer(implementation, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{Resources: &mcp.ResourceCapabilities{Subscribe: true}},
@@ -164,12 +164,15 @@ func testStatefulResourceMethods(t *testing.T, driver, scenario string) {
 	modern := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return upstream }, &mcp.StreamableHTTPOptions{Stateless: true})
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if scenario == "unsupported-outgoing" {
-			if r.Header.Get("Mcp-Method") == "server/discover" {
-				http.Error(w, "unsupported upstream protocol", http.StatusBadRequest)
-			} else {
-				oldCalls.Add(1)
-				http.Error(w, "unsupported fixture call", http.StatusBadRequest)
+			if r.Method != http.MethodPost {
+				unexpectedCalls.Add(1)
+			} else if raw, err := io.ReadAll(r.Body); err == nil {
+				method := exactFeatureObject(raw).string("method")
+				if method != "initialize" && method != "server/discover" {
+					unexpectedCalls.Add(1)
+				}
 			}
+			http.Error(w, "unsupported upstream protocol", http.StatusBadRequest)
 			return
 		}
 		modern.ServeHTTP(w, r)
@@ -571,8 +574,8 @@ func testStatefulResourceMethods(t *testing.T, driver, scenario string) {
 		waitStatefulResourceLease(t, h)
 	case "unsupported-outgoing":
 		post("2", statefulResourceSubscribe, alias, false)
-		if oldCalls.Load() != 0 {
-			t.Fatal("attempted an older outgoing transport")
+		if unexpectedCalls.Load() != 0 {
+			t.Fatal("continued after the unsupported upstream refused discovery and initialization")
 		}
 		quiet(stream)
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -157,9 +158,9 @@ type resourceSubscription struct {
 }
 
 type resourceSubscriptionOptions struct {
-	modernOnly bool
-	allowed    func() bool
-	update     func()
+	streamableOnly bool
+	allowed        func() bool
+	update         func()
 }
 
 func requireResourceSubscription(ctx context.Context, uri string) error {
@@ -185,7 +186,7 @@ func (h *incomingHandler) openResourceSubscription(ctx, admission context.Contex
 		return nil
 	}
 	u, uri, err := incomingFeatureUpstream(access, alias, false)
-	if err != nil || u.authOAuth || u.AuthError || options.modernOnly && u.Transport == "sse" {
+	if err != nil || u.authOAuth || u.AuthError || options.streamableOnly && u.Transport == "sse" {
 		return nil
 	}
 	policy, err := h.backend.NetworkPolicy(read)
@@ -227,7 +228,14 @@ func (s *resourceSubscription) guard(ctx context.Context, u Upstream) error {
 }
 
 func (s *resourceSubscription) guardScope(ctx context.Context, u Upstream) error {
-	if !u.AuthExpiresAt.IsZero() && !time.Now().Before(u.AuthExpiresAt) || s.options.allowed != nil && !s.options.allowed() {
+	if s.options.allowed != nil && !s.options.allowed() {
+		return errIncomingDenied
+	}
+	return s.guardAccess(ctx, u)
+}
+
+func (s *resourceSubscription) guardAccess(ctx context.Context, u Upstream) error {
+	if !u.AuthExpiresAt.IsZero() && !time.Now().Before(u.AuthExpiresAt) {
 		return errIncomingDenied
 	}
 	actual, _, policy, err := s.source.resolve(ctx, s.id, s.upstream.ID, pollResources)
@@ -248,13 +256,17 @@ func (s *resourceSubscription) httpClient() *http.Client {
 }
 
 func (s *resourceSubscription) resourceHTTPClient(separateRequests bool) *http.Client {
-	verify := s.verify
-	if separateRequests {
-		verify = func(ctx context.Context) error {
-			read, cancel := context.WithTimeout(ctx, catalogReadTimeout)
-			defer cancel()
-			return s.guardScope(read, s.upstream)
+	return s.resourceHTTPClientWithScope(separateRequests, s.guardScope)
+}
+
+func (s *resourceSubscription) resourceHTTPClientWithScope(separateRequests bool, scope func(context.Context, Upstream) error) *http.Client {
+	verify := func(ctx context.Context) error {
+		if !separateRequests && s.ctx.Err() != nil {
+			return errIncomingDenied
 		}
+		read, cancel := context.WithTimeout(ctx, catalogReadTimeout)
+		defer cancel()
+		return scope(read, s.upstream)
 	}
 	expected := promptPolicyRules(s.policy)
 	client := HTTPClient(func(ctx context.Context) (NetworkPolicy, error) {
@@ -273,12 +285,23 @@ func (s *resourceSubscription) resourceHTTPClient(separateRequests bool) *http.C
 		if err := verify(r.Context()); err != nil {
 			return nil, err
 		}
-		if separateRequests {
+		if separateRequests && !s.options.streamableOnly {
 			return base.RoundTrip(r)
 		}
 		ctx, cancel := context.WithCancel(r.Context())
-		stop := context.AfterFunc(s.ctx, cancel)
-		closeRequest := func() { stop(); cancel() }
+		var stop func() bool
+		if !separateRequests {
+			stop = context.AfterFunc(s.ctx, cancel)
+		}
+		if s.options.streamableOnly {
+			ctx = resourceDispatchContext(ctx, cancel, verify)
+		}
+		closeRequest := func() {
+			if stop != nil {
+				stop()
+			}
+			cancel()
+		}
 		res, err := base.RoundTrip(r.Clone(ctx))
 		if err != nil {
 			closeRequest()
@@ -289,6 +312,17 @@ func (s *resourceSubscription) resourceHTTPClient(separateRequests bool) *http.C
 	})
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return client
+}
+
+func resourceDispatchContext(ctx context.Context, cancel context.CancelFunc, verify func(context.Context) error) context.Context {
+	// This transport disables keep-alives. Check after TCP/TLS and before
+	// HTTP writes, without interrupting an already dispatched RPC on revoke.
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		if err := verify(ctx); err != nil || ctx.Err() != nil {
+			cancel()
+			_ = info.Conn.Close()
+		}
+	}})
 }
 
 type resourceResponseBody struct {
@@ -310,7 +344,7 @@ func (s *resourceSubscription) listed(ctx context.Context, client *http.Client) 
 	responses := &responseReader{method: resourceFeatureList.method, remaining: promptPollByteLimit, noRedirect: true}
 	if s.stateful != nil {
 		responses.protocolVersion = statefulResourcePushVersion
-	} else if s.options.modernOnly {
+	} else if s.options.streamableOnly {
 		responses.protocolVersion = incomingStatelessVersion
 	}
 	items, err := s.h.collectFeatureListWith(read, read, s.id, s.upstream, responses,
@@ -345,9 +379,6 @@ func (s *resourceSubscription) attach(admission context.Context) error {
 		&mcp.ClientSessionOptions{ProtocolVersion: incomingStatelessVersion}, false, nil, push)
 	stopDiscover()
 	if err != nil {
-		if s.options.modernOnly {
-			return err
-		}
 		return s.attachStateful(admission, client)
 	}
 	s.session = cs
