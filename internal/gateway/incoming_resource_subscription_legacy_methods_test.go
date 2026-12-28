@@ -25,7 +25,7 @@ func TestIncomingLegacyResourceMethodsWire(t *testing.T) {
 				t.Run(version, func(t *testing.T) {
 					for _, scenario := range []string{
 						"wire", "revoke", "unsubscribe-before-flush", "write-failure", "short-write", "flush-failure",
-						"get-close", "upstream-loss", "shutdown", "unlisted", "explicit-sse", "stateful-upstream",
+						"get-close", "upstream-loss", "shutdown", "unlisted", "explicit-sse",
 					} {
 						t.Run(scenario, func(t *testing.T) {
 							testIncomingLegacyResourceMethods(t, driver, version, scenario)
@@ -144,7 +144,7 @@ func testIncomingLegacyResourceMethods(t *testing.T, driver, version, scenario s
 			}
 		})
 	modern := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return source },
-		&mcp.StreamableHTTPOptions{Stateless: scenario != "stateful-upstream", StreamKeepAlive: -1})
+		&mcp.StreamableHTTPOptions{Stateless: true, StreamKeepAlive: -1})
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			legacyGets.Add(1)
@@ -232,7 +232,7 @@ func testIncomingLegacyResourceMethods(t *testing.T, driver, version, scenario s
 		}
 	}
 	switch scenario {
-	case "unlisted", "explicit-sse", "stateful-upstream":
+	case "unlisted", "explicit-sse":
 		if scenario == "unlisted" {
 			alias += "/child"
 		}

@@ -159,7 +159,7 @@ type resourceSubscription struct {
 
 type resourceSubscriptionOptions struct {
 	statefulInbound bool
-	modernOnly      bool
+	legacyInbound   bool
 	allowed         func() bool
 	update          func()
 }
@@ -187,7 +187,7 @@ func (h *incomingHandler) openResourceSubscription(ctx, admission context.Contex
 		return nil
 	}
 	u, uri, err := incomingFeatureUpstream(access, alias, false)
-	if err != nil || u.authOAuth || u.AuthError || options.modernOnly && u.Transport == "sse" {
+	if err != nil || u.authOAuth || u.AuthError || options.legacyInbound && u.Transport == "sse" {
 		return nil
 	}
 	policy, err := h.backend.NetworkPolicy(read)
@@ -283,7 +283,7 @@ func (s *resourceSubscription) resourceHTTPClientWithScope(separateRequests bool
 	})
 	base := client.Transport
 	// The legacy adapter already admits its own requests after TCP/TLS.
-	checkDispatch := (s.options.statefulInbound || s.options.modernOnly) && s.upstream.Transport != "sse"
+	checkDispatch := (s.options.statefulInbound || s.options.legacyInbound) && s.upstream.Transport != "sse"
 	client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
 		if err := verify(r.Context()); err != nil {
 			return nil, err
@@ -347,7 +347,7 @@ func (s *resourceSubscription) listed(ctx context.Context, client *http.Client) 
 	responses := &responseReader{method: resourceFeatureList.method, remaining: promptPollByteLimit, noRedirect: true}
 	if s.stateful != nil {
 		responses.protocolVersion = statefulResourcePushVersion
-	} else if s.options.statefulInbound || s.options.modernOnly {
+	} else if s.options.statefulInbound || s.options.legacyInbound {
 		responses.protocolVersion = incomingStatelessVersion
 	}
 	items, err := s.h.collectFeatureListWith(read, read, s.id, s.upstream, responses,
@@ -382,9 +382,6 @@ func (s *resourceSubscription) attach(admission context.Context) error {
 		&mcp.ClientSessionOptions{ProtocolVersion: incomingStatelessVersion}, false, nil, push)
 	stopDiscover()
 	if err != nil {
-		if s.options.modernOnly {
-			return err
-		}
 		return s.attachStateful(admission, client)
 	}
 	s.session = cs

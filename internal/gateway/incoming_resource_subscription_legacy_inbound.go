@@ -183,8 +183,8 @@ func (h *incomingHandler) openLegacyResource(ctx context.Context, id incomingIde
 	stop := context.AfterFunc(lease.ctx, cancel)
 	defer stop()
 	sub := h.openResourceSubscription(lease.ctx, admission, id, lease.uri, resourceSubscriptionOptions{
-		modernOnly: true,
-		allowed:    func() bool { return lease.ctx.Err() == nil },
+		legacyInbound: true,
+		allowed:       func() bool { return lease.ctx.Err() == nil },
 	})
 	s := lease.state
 	if sub == nil || sub.confirmAdmission(admission) != nil || admission.Err() != nil {

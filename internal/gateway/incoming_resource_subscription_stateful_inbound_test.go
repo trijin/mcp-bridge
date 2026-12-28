@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"mcp-bridge/internal/core"
 )
 
@@ -24,7 +25,24 @@ func TestStatefulResourceMethodsStatefulUpstreamWire(t *testing.T) {
 				"unsubscribe", "delete", "revoke", "revoke-during-post", "outgoing-get-loss",
 				"wrong-id", "post-sse", "missing",
 			} {
-				t.Run(scenario, func(t *testing.T) { testStatefulMethodsStatefulUpstream(t, driver, scenario) })
+				t.Run(scenario, func(t *testing.T) { testStatefulMethodsStatefulUpstream(t, driver, scenario, "") })
+			}
+		})
+	}
+}
+
+func TestLegacyResourceMethodsStatefulUpstreamWire(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		t.Run(driver, func(t *testing.T) {
+			for _, version := range []string{incomingLegacyCompletionVersion, incomingStatefulCompletionVersion} {
+				for _, scenario := range []string{
+					"unsubscribe", "delete", "revoke", "revoke-during-post", "outgoing-get-loss",
+					"incoming-get-loss-during-post", "wrong-id", "post-sse", "missing", "oauth",
+				} {
+					t.Run(version+"/"+scenario, func(t *testing.T) {
+						testStatefulMethodsStatefulUpstream(t, driver, scenario, version)
+					})
+				}
 			}
 		})
 	}
@@ -100,7 +118,95 @@ func TestStatefulResourceDispatchAfterTLS(t *testing.T) {
 	}
 }
 
-func testStatefulMethodsStatefulUpstream(t *testing.T, driver, scenario string) {
+type statefulSubscribeAccessFixture struct {
+	catalogFixture
+	checkStarted chan struct{}
+	releaseCheck <-chan struct{}
+}
+
+func (f *statefulSubscribeAccessFixture) NetworkPolicy(ctx context.Context) (NetworkPolicy, error) {
+	close(f.checkStarted)
+	select {
+	case <-f.releaseCheck:
+		return NetworkPolicy{}, nil
+	case <-ctx.Done():
+		return NetworkPolicy{}, ctx.Err()
+	}
+}
+
+func TestLegacyStatefulSubscribeRechecksAdmissionAfterTLS(t *testing.T) {
+	for _, stopped := range []string{"none", "admission", "incoming", "outgoing"} {
+		t.Run(stopped, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			lease, stopLease := context.WithCancel(ctx)
+			defer stopLease()
+			admission, stopAdmission := context.WithCancel(ctx)
+			defer stopAdmission()
+			var requests atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			transport := server.Client().Transport.(*http.Transport).Clone()
+			transport.DisableKeepAlives = true
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport}
+			checkStarted, release := make(chan struct{}), make(chan struct{})
+			releaseCheck := sync.OnceFunc(func() { close(release) })
+			defer releaseCheck()
+			u := Upstream{ID: "source", URL: server.URL, Transport: "streamable", ResourcesAndPrompts: true}
+			backend := &statefulSubscribeAccessFixture{checkStarted: checkStarted, releaseCheck: release}
+			backend.list.Store(&Access{AccountID: "owner", GrantID: "grant", Upstreams: []Upstream{u}})
+			h := &incomingHandler{backend: backend}
+			sub := &resourceSubscription{h: h, source: h.newPromptSnapshotSource(), ctx: lease, upstream: u,
+				id: incomingIdentity{account: "owner", grant: "grant"}}
+			sub.key = sub.source.generation("owner", u, NetworkPolicy{}, pollResources)
+			sub.push = sub.newPush()
+			push := &statefulResourcePush{sub: sub, admission: admission}
+			dispatch := resourceDispatchContext(ctx, cancel, func(ctx context.Context) error {
+				return push.guardSubscribe(ctx, u)
+			})
+			req, err := http.NewRequestWithContext(dispatch, http.MethodPost, server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finished := make(chan error, 1)
+			go func() {
+				res, err := client.Do(req)
+				if err == nil {
+					_ = res.Body.Close()
+				}
+				finished <- err
+			}()
+			select {
+			case <-checkStarted:
+			case <-ctx.Done():
+				t.Fatalf("outgoing POST did not reach access resolution after TLS: %v", ctx.Err())
+			}
+			switch stopped {
+			case "admission":
+				stopAdmission()
+			case "incoming":
+				stopLease()
+			case "outgoing":
+				push.endGET()
+			}
+			releaseCheck()
+			err = <-finished
+			want := int32(0)
+			if stopped == "none" {
+				want = 1
+			}
+			if (err == nil) != (want == 1) || requests.Load() != want {
+				t.Fatalf("dispatch after TLS: error=%v, requests=%d, want=%d", err, requests.Load(), want)
+			}
+		})
+	}
+}
+
+func testStatefulMethodsStatefulUpstream(t *testing.T, driver, scenario, legacyVersion string) {
 	t.Helper()
 	dsn := filepath.Join(t.TempDir(), "resource.sqlite")
 	if driver == "postgres" {
@@ -259,7 +365,19 @@ func testStatefulMethodsStatefulUpstream(t *testing.T, driver, scenario string) 
 	t.Cleanup(disconnect)
 	t.Cleanup(releasePost)
 
-	u := featureTestUpstream(t, db, owner.ID, "streamable", up.URL+"/ресурсы?scope=a%2Fb")
+	transport := "streamable"
+	if legacyVersion != "" {
+		transport = "auto"
+	}
+	u := featureTestUpstream(t, db, owner.ID, transport, up.URL+"/ресурсы?scope=a%2Fb")
+	if scenario == "oauth" {
+		u.Auth = "oauth"
+		u.Secret = `{}`
+		u, err = db.SaveUpstream(t.Context(), owner.ID, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	policy := core.Policy{Upstreams: map[string]core.Selection{u.ID: {ResourcesAndPrompts: true}}}
 	// Keep the ordinary implicit list poller outside this fixture. The three
 	// allowed upstreams leave the URI subscription and tools watcher enabled.
@@ -280,6 +398,7 @@ func testStatefulMethodsStatefulUpstream(t *testing.T, driver, scenario string) 
 	h.resourceSubscriptions.interval = 100 * time.Millisecond
 	h.resourceSubscriptions.spacing = time.Millisecond
 	flushEntered, flushAllowed := make(chan struct{}), make(chan struct{})
+	incomingGETLost := make(chan struct{})
 	releaseFlush := sync.OnceFunc(func() { close(flushAllowed) })
 	defer releaseFlush()
 	bridge := catalogTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -294,15 +413,160 @@ func testStatefulMethodsStatefulUpstream(t *testing.T, driver, scenario string) 
 				}
 			}}
 		}
+		if legacyVersion != "" && r.Method == http.MethodGet {
+			context.AfterFunc(r.Context(), func() { close(incomingGETLost) })
+			if scenario == "unsubscribe" {
+				w = &legacyResourceGateWriter{ResponseWriter: w, t: t, request: r.Context(),
+					entered: flushEntered, release: flushAllowed}
+			}
+		}
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(bridge.Close)
 	cleanupStatefulCatalogTestHandler(t, shutdown)
 	endpoint := bridge.URL + "/mcp"
+	alias := incomingResourceScheme(u.ID) + resourceSubscriptionFixtureURI
+	if legacyVersion != "" {
+		legacyResources := make(chan *legacyResourceState, 1)
+		if scenario == "unsubscribe" {
+			id := incomingIdentity{bearer: grant.Secret, account: owner.ID, grant: grant.ID, path: "/mcp", host: strings.TrimPrefix(bridge.URL, "http://")}
+			h.legacy[id.binding()] = &incomingLegacy{handler: mcp.NewSSEHandler(func(r *http.Request) *mcp.Server {
+				observation := r.Context().Value(legacyCatalogKey{}).(*legacyCatalogObservation)
+				legacyResources <- &observation.resources
+				return h.server(r.Context().Value(incomingIdentityKey{}).(incomingIdentity), nil, nil, legacyCompletion, nil, observation)
+			}, nil)}
+		}
+		stream := openLegacyCatalogStream(t, endpoint, grant.Secret)
+		stream.initializeCapabilities(legacyVersion, legacyVersion, true, false)
+		stream.post(initializedCatalogSession)
+		stream.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":-0,"method":"resources/subscribe","params":{"uri":%q}}`, alias))
+		await := func(ch <-chan struct{}, what string) {
+			t.Helper()
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				t.Fatalf("waiting for %s", what)
+			}
+		}
+		emit := func(uri string) {
+			upstreamFrames <- fmt.Sprintf(`{"jsonrpc":"2.0","method":%q,"params":{"uri":%q}}`, resourceUpdatedMethod, uri)
+		}
+		revoke := func() {
+			t.Helper()
+			if err := db.DeleteGrant(t.Context(), owner.ID, grant.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		skipped := scenario == "missing" || scenario == "oauth"
+		if !skipped {
+			select {
+			case id := <-subscribeID:
+				if scenario == "wrong-id" {
+					upstreamFrames <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{}}`, id)
+					stream.quiet()
+				}
+			case <-ctx.Done():
+				t.Fatal("missing outgoing subscribe POST")
+			}
+			switch scenario {
+			case "unsubscribe":
+				emit(resourceSubscriptionFixtureURI)
+				stream.quiet()
+			case "revoke-during-post":
+				revoke()
+				await(getEnded, "revoked upstream GET")
+			case "incoming-get-loss-during-post":
+				stream.cancel()
+				await(incomingGETLost, "incoming GET cancellation")
+				select {
+				case <-subscribeFinished:
+					t.Fatal("inbound cancellation ended the held upstream POST")
+				case <-time.After(60 * time.Millisecond):
+				}
+			}
+		}
+		releasePost()
+		if !skipped && !<-subscribeFinished {
+			t.Fatal("already dispatched subscribe did not finish")
+		}
+		if scenario == "unsubscribe" {
+			await(flushEntered, "incoming subscribe result at flush")
+			resources := <-legacyResources
+			hasPendingUpdate := func() bool {
+				resources.mu.Lock()
+				defer resources.mu.Unlock()
+				lease := resources.current
+				return lease != nil && lease.sub != nil && len(lease.sub.push.pending) != 0
+			}
+			if hasPendingUpdate() {
+				t.Fatal("outgoing update was queued before subscribe acknowledgement")
+			}
+			emit(resourceSubscriptionFixtureURI)
+			waitStatefulCatalog(t, hasPendingUpdate)
+			releaseFlush()
+		}
+		success := scenario == "unsubscribe" || scenario == "delete" || scenario == "revoke" || scenario == "outgoing-get-loss"
+		if scenario != "incoming-get-loss-during-post" {
+			frame := stream.data()
+			if string(frame.ID) != "0" || (string(frame.Result) == "{}") != success || (len(frame.Error) == 0) != success {
+				t.Fatalf("incorrect response on the common GET: %+v", frame)
+			}
+		}
+		switch scenario {
+		case "unsubscribe":
+			frame := stream.data()
+			params := exactFeatureObject(frame.Params)
+			if frame.Method != resourceUpdatedMethod || len(frame.ID) != 0 || len(params) != 1 || params.string("uri") != alias {
+				t.Fatalf("wrong addressed notification: %+v", frame)
+			}
+			stream.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":"42","method":"resources/unsubscribe","params":{"uri":%q}}`, alias))
+			frame = stream.data()
+			if string(frame.ID) != `"42"` || string(frame.Result) != "{}" || frame.Error != nil {
+				t.Fatalf("wrong unsubscribe response: %+v", frame)
+			}
+		case "delete":
+			stream.cancel()
+			await(incomingGETLost, "closed incoming GET")
+		case "revoke":
+			revoke()
+		case "outgoing-get-loss":
+			disconnect()
+			await(getEnded, "outgoing GET EOF")
+		}
+		waitStatefulResourceLease(t, h)
+		switch scenario {
+		case "unsubscribe", "delete", "incoming-get-loss-during-post":
+			await(getEnded, "outgoing GET cleanup")
+			if unsubscribed.Load() != 1 || deleted.Load() != 1 {
+				t.Fatalf("remote cleanup unsubscribe=%d DELETE=%d", unsubscribed.Load(), deleted.Load())
+			}
+		case "revoke", "revoke-during-post":
+			if unsubscribed.Load() != 0 || deleted.Load() != 0 {
+				t.Fatal("a remote cleanup request escaped after revocation")
+			}
+		case "outgoing-get-loss":
+			if unsubscribed.Load() != 0 || deleted.Load() != 1 {
+				t.Fatalf("cleanup after GET loss unsubscribe=%d DELETE=%d", unsubscribed.Load(), deleted.Load())
+			}
+			stream.rpc("7", "ping")
+		case "missing":
+			if subscribed.Load() != 0 || secondPages.Load() == 0 {
+				t.Fatal("URI passed an empty complete catalog")
+			}
+		case "oauth":
+			if discovers.Load() != 0 || initializations.Load() != 0 || getSession.Load() != nil {
+				t.Fatal("outgoing OAuth reached the endpoint")
+			}
+			return
+		}
+		if discovers.Load() == 0 || initializations.Load() == 0 || getSession.Load() == nil {
+			t.Fatal("the stateful fallback did not run")
+		}
+		return
+	}
 	session := statefulCatalogTestCapabilities(t, endpoint, grant.Secret, true, false)
 	statefulCatalogTestInitialize(t, endpoint, grant.Secret, session)
 	stream := openStatefulCatalogTestStream(t, endpoint, grant.Secret, session)
-	alias := incomingResourceScheme(u.ID) + resourceSubscriptionFixtureURI
 	subscribe := fmt.Sprintf(`{"jsonrpc":"2.0","id":"attach","method":"resources/subscribe","params":{"uri":%q}}`, alias)
 
 	type postResult struct {

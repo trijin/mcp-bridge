@@ -20,13 +20,14 @@ const statefulResourcePushVersion = "2025-11-25"
 // Keep the native SDK transport so its negotiated session opens the GET.
 // The HTTP boundary separates that GET's notifications from responses to POST.
 type statefulResourcePush struct {
-	sub       *resourceSubscription
-	client    *http.Client
-	header    http.Header
-	connect   context.Context
-	endpoint  string
-	admission context.Context
-	cleanup   http.RoundTripper
+	sub                *resourceSubscription
+	client             *http.Client
+	header             http.Header
+	connect            context.Context
+	endpoint           string
+	admission          context.Context
+	cleanup            http.RoundTripper
+	subscribeTransport http.RoundTripper
 
 	mu              sync.Mutex
 	session         string
@@ -62,6 +63,9 @@ func (s *resourceSubscription) attachStateful(admission context.Context, lists *
 		finish()
 	})
 	state := &statefulResourcePush{sub: s, client: s.resourceHTTPClient(true), header: headers, connect: ctx, endpoint: endpoint.String(), admission: monitor}
+	if s.options.legacyInbound {
+		state.subscribeTransport = s.resourceHTTPClientWithScope(true, state.guardSubscribe).Transport
+	}
 	if s.options.allowed != nil {
 		// Only validated teardown calls use this transport. The SDK can
 		// initiate DELETE on GET failure before the local watcher closes.
@@ -93,6 +97,21 @@ func (s *resourceSubscription) attachStateful(admission context.Context, lists *
 	return s.confirm(admission)
 }
 
+func (s *statefulResourcePush) guardSubscribe(ctx context.Context, u Upstream) error {
+	if err := s.admission.Err(); err != nil {
+		return err
+	}
+	if err := s.sub.guard(ctx, u); err != nil {
+		return err
+	}
+	// Access checks can block while the detached POST still has time left.
+	// Recheck both streams after that work before admitting a new write.
+	if s.sub.ctx.Err() != nil || s.sub.push.ended() {
+		return errIncomingDenied
+	}
+	return s.admission.Err()
+}
+
 func (s *statefulResourcePush) ready() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -104,13 +123,19 @@ func (s *statefulResourcePush) subscribe(ctx context.Context, cs *mcp.ClientSess
 	defer cancel()
 	done := make(chan struct{})
 	s.mu.Lock()
-	if !s.getReady || s.sub.push.ended() {
+	if !s.getReady || s.sub.push.ended() || ctx.Err() != nil {
 		s.mu.Unlock()
 		return errUpstream
 	}
 	s.subscribeDone = done
 	s.mu.Unlock()
 	defer close(done)
+	if s.subscribeTransport != nil {
+		deadline, _ := ctx.Deadline()
+		wait, stop := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+		defer stop()
+		return cs.Subscribe(wait, &mcp.SubscribeParams{URI: s.sub.uri})
+	}
 	return cs.Subscribe(ctx, &mcp.SubscribeParams{URI: s.sub.uri})
 }
 
@@ -252,6 +277,9 @@ func (s *statefulResourcePush) post(req *http.Request) (*http.Response, error) {
 	transport := s.client.Transport
 	if method == "resources/unsubscribe" && s.cleanup != nil {
 		transport = s.cleanup
+	}
+	if method == "resources/subscribe" && s.subscribeTransport != nil {
+		transport = s.subscribeTransport
 	}
 	res, err := transport.RoundTrip(req)
 	if err != nil {
