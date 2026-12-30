@@ -1,0 +1,31 @@
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "DejaVu Sans, sans-serif"
+    actorBkg: "#e6efff"
+    actorBorder: "#a5b8d4"
+    noteBkgColor: "#f1f5f9"
+    noteBorderColor: "#bccbdd"
+  sequence:
+    mirrorActors: false
+    actorMargin: 65
+---
+sequenceDiagram
+    participant C as Клиент<br/>HTTP+SSE
+    participant B as MCP Bridge
+    participant U as Upstream<br/>Streamable HTTP 2025-11-25
+    C->>B: Открывает общий GET SSE
+    B-->>C: SSE · endpoint с адресом POST
+    C->>B: POST · resources/subscribe<br/>URI Bridge из resources/list
+    B-->>C: Ответ на POST · пустой HTTP 202
+    Note over B: Начальная проверка доступа и URI
+    B->>U: Открывает отдельный GET SSE<br/>в выделенной сессии
+    U-->>B: GET SSE той же сессии готов
+    B->>U: POST · resources/subscribe<br/>URI upstream
+    U-->>B: Ответ на POST · результат JSON-RPC
+    U-->>B: Отдельный GET · notifications/resources/updated<br/>Пример раннего обновления
+    Note over B: Обновление ждёт flush результата subscribe
+    B-->>C: Общий GET · результат subscribe<br/>ID клиентского запроса
+    Note over B: Успешный flush результата
+    B-->>C: Общий GET · notifications/resources/updated<br/>URI Bridge
