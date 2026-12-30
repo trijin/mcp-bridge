@@ -65,7 +65,7 @@ func (s *resourceSubscription) attachLegacy(admission context.Context) error {
 		sub: s, client: s.resourceHTTPClient(true), header: header,
 		stream: stream, cancel: cancel, monitorDone: make(chan struct{}),
 	}
-	if s.options.statefulInbound {
+	if s.options.statefulInbound || s.options.legacyInbound {
 		p.cleanup = s.resourceHTTPClientWithScope(true, s.guardAccess)
 	}
 	s.legacy = p
@@ -121,7 +121,7 @@ func (p *legacyResourcePush) open(admission context.Context, address string) err
 	defer cancel()
 	stop := context.AfterFunc(handshake, p.stop)
 	defer stop()
-	req, err := http.NewRequestWithContext(p.dispatchContext(p.stream, p.cancel, nil), http.MethodGet, origin.String(), nil)
+	req, err := http.NewRequestWithContext(p.dispatchContext(p.stream, handshake, p.cancel, nil), http.MethodGet, origin.String(), nil)
 	if err != nil {
 		return err
 	}
@@ -286,8 +286,10 @@ func (p *legacyResourcePush) post(ctx context.Context, cancel context.CancelFunc
 		return errUpstream
 	}
 	var id json.RawMessage
+	admission := ctx
 	if pending != nil {
 		id = pending.id
+		admission = pending.admission
 	}
 	call := struct {
 		JSONRPC string          `json:"jsonrpc"`
@@ -299,7 +301,7 @@ func (p *legacyResourcePush) post(ctx context.Context, cancel context.CancelFunc
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(p.dispatchContext(ctx, cancel, pending), http.MethodPost, p.endpoint, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(p.dispatchContext(ctx, admission, cancel, pending), http.MethodPost, p.endpoint, bytes.NewReader(data))
 	if err != nil || req.URL.String() != p.endpoint {
 		return errUpstream
 	}
@@ -321,18 +323,18 @@ func (p *legacyResourcePush) post(ctx context.Context, cancel context.CancelFunc
 	return nil
 }
 
-func (p *legacyResourcePush) dispatchContext(ctx context.Context, cancel context.CancelFunc, pending *legacyResourceCall) context.Context {
+func (p *legacyResourcePush) dispatchContext(ctx, admission context.Context, cancel context.CancelFunc, pending *legacyResourceCall) context.Context {
 	// This client disables keep-alives. GotConn is after TCP and any TLS
 	// handshake, before the transport is handed the request to write.
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-		if !p.dispatch(ctx, pending) {
+		if !p.dispatch(ctx, admission, pending) {
 			cancel()
 			_ = info.Conn.Close()
 		}
 	}})
 }
 
-func (p *legacyResourcePush) dispatch(ctx context.Context, pending *legacyResourceCall) bool {
+func (p *legacyResourcePush) dispatch(ctx, admission context.Context, pending *legacyResourceCall) bool {
 	verify, cancel := context.WithTimeout(ctx, catalogReadTimeout)
 	scope := p.sub.guardScope
 	if pending != nil && pending.cleanup {
@@ -342,9 +344,14 @@ func (p *legacyResourcePush) dispatch(ctx context.Context, pending *legacyResour
 	cancel()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err != nil || ctx.Err() != nil || p.stopped ||
+	if err != nil || ctx.Err() != nil || admission.Err() != nil || p.stream.Err() != nil || p.stopped ||
 		p.closing && (pending == nil || pending.method != "resources/unsubscribe") ||
-		pending != nil && (p.inFlight != pending || pending.admission.Err() != nil) {
+		pending != nil && p.inFlight != pending {
+		return false
+	}
+	// The inbound legacy lease owns this context. It can stop while the
+	// access check is blocked even if the detached POST or GET is still live.
+	if p.sub.options.legacyInbound && (pending == nil || !pending.cleanup) && p.sub.ctx.Err() != nil {
 		return false
 	}
 	if pending != nil {

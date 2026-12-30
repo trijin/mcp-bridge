@@ -147,7 +147,100 @@ func TestLegacyResourceStopsBeforeDispatch(t *testing.T) {
 	}
 }
 
+func TestLegacyInboundResourceRechecksAfterTLS(t *testing.T) {
+	for _, stopped := range []string{"none", "open-admission", "local-get", "local-post", "outgoing-get", "own-cleanup"} {
+		t.Run(stopped, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			lease, stopLease := context.WithCancel(ctx)
+			defer stopLease()
+			stream, stopStream := context.WithCancel(ctx)
+			defer stopStream()
+			admission, stopAdmission := context.WithCancel(ctx)
+			defer stopAdmission()
+			var requests atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer server.Close()
+			transport := server.Client().Transport.(*http.Transport).Clone()
+			transport.DisableKeepAlives = true
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport}
+			checkStarted, release := make(chan struct{}), make(chan struct{})
+			releaseCheck := sync.OnceFunc(func() { close(release) })
+			defer releaseCheck()
+			u := Upstream{ID: "source", URL: server.URL, Transport: "sse", ResourcesAndPrompts: true}
+			backend := &statefulSubscribeAccessFixture{checkStarted: checkStarted, releaseCheck: release}
+			backend.list.Store(&Access{AccountID: "owner", GrantID: "grant", Upstreams: []Upstream{u}})
+			h := &incomingHandler{backend: backend}
+			sub := &resourceSubscription{h: h, source: h.newPromptSnapshotSource(), ctx: lease, upstream: u,
+				id: incomingIdentity{account: "owner", grant: "grant"}, options: resourceSubscriptionOptions{
+					legacyInbound: true, allowed: func() bool { return lease.Err() == nil },
+				}}
+			sub.key = sub.source.generation("owner", u, NetworkPolicy{}, pollResources)
+			sub.push = sub.newPush()
+			push := &legacyResourcePush{sub: sub, stream: stream, cancel: stopStream}
+			method := http.MethodGet
+			var pending *legacyResourceCall
+			if stopped != "local-get" && stopped != "open-admission" {
+				method = http.MethodPost
+				pending = &legacyResourceCall{method: "resources/subscribe", admission: admission, cancel: cancel}
+				if stopped == "own-cleanup" {
+					push.closing = true
+					pending.cleanup = true
+					pending.method = "resources/unsubscribe"
+				}
+				push.inFlight = pending
+			}
+			req, err := http.NewRequestWithContext(push.dispatchContext(ctx, admission, cancel, pending), method, server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finished := make(chan error, 1)
+			go func() {
+				res, err := client.Do(req)
+				if err == nil {
+					_ = res.Body.Close()
+				}
+				finished <- err
+			}()
+			select {
+			case <-checkStarted:
+			case <-ctx.Done():
+				t.Fatalf("outgoing request did not reach the access check after TLS: %v", ctx.Err())
+			}
+			switch stopped {
+			case "open-admission":
+				stopAdmission()
+			case "local-get", "local-post", "own-cleanup":
+				stopLease()
+			case "outgoing-get":
+				// Stop the outgoing GET without canceling the separate
+				// transport context of this not-yet-dispatched POST.
+				stopStream()
+			}
+			releaseCheck()
+			err = <-finished
+			want := int32(0)
+			if stopped == "none" || stopped == "own-cleanup" {
+				want = 1
+			}
+			if (err == nil) != (want == 1) || requests.Load() != want {
+				t.Fatalf("dispatch after TLS: error=%v, requests=%d, want=%d", err, requests.Load(), want)
+			}
+		})
+	}
+}
+
 func TestLegacyResourceCleanupAfterUnsentMembership(t *testing.T) {
+	t.Run("streamable-inbound", func(t *testing.T) { testLegacyResourceCleanupAfterUnsentMembership(t, false) })
+	t.Run("legacy-inbound", func(t *testing.T) { testLegacyResourceCleanupAfterUnsentMembership(t, true) })
+}
+
+func testLegacyResourceCleanupAfterUnsentMembership(t *testing.T, legacyInbound bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	frames := make(chan string)
@@ -209,7 +302,7 @@ func TestLegacyResourceCleanupAfterUnsentMembership(t *testing.T) {
 	sub := &resourceSubscription{
 		h: h, source: h.newPromptSnapshotSource(), ctx: ctx, upstream: u,
 		id: incomingIdentity{account: "owner", grant: "grant"}, uri: resourceSubscriptionFixtureURI,
-		options: resourceSubscriptionOptions{statefulInbound: true, allowed: live.Load},
+		options: resourceSubscriptionOptions{statefulInbound: !legacyInbound, legacyInbound: legacyInbound, allowed: live.Load},
 	}
 	sub.key = sub.source.generation("owner", u, NetworkPolicy{}, pollResources)
 	sub.push = sub.newPush()

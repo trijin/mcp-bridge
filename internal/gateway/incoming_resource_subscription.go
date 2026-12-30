@@ -187,7 +187,7 @@ func (h *incomingHandler) openResourceSubscription(ctx, admission context.Contex
 		return nil
 	}
 	u, uri, err := incomingFeatureUpstream(access, alias, false)
-	if err != nil || u.authOAuth || u.AuthError || options.legacyInbound && u.Transport == "sse" {
+	if err != nil || u.authOAuth || u.AuthError {
 		return nil
 	}
 	policy, err := h.backend.NetworkPolicy(read)

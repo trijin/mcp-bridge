@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"mcp-bridge/internal/core"
 )
 
@@ -26,7 +27,7 @@ func TestStatefulResourceMethodsLegacyUpstreamWire(t *testing.T) {
 					"revoke-during-cleanup", "unlisted", "auto",
 				} {
 					t.Run(version+"/"+scenario, func(t *testing.T) {
-						testStatefulMethodsLegacyUpstream(t, driver, version, scenario)
+						testResourceMethodsLegacyUpstream(t, driver, "", version, scenario)
 					})
 				}
 			}
@@ -34,7 +35,26 @@ func TestStatefulResourceMethodsLegacyUpstreamWire(t *testing.T) {
 	}
 }
 
-func testStatefulMethodsLegacyUpstream(t *testing.T, driver, version, scenario string) {
+func TestLegacyResourceMethodsLegacyUpstreamWire(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		t.Run(driver, func(t *testing.T) {
+			for _, in := range []string{incomingLegacyCompletionVersion, incomingStatefulCompletionVersion} {
+				for _, out := range []string{legacyResourcePushVersion, legacyResourcePushVersion2025} {
+					for _, scenario := range []string{
+						"unsubscribe", "delete", "get-loss", "revoke", "revoke-during-post",
+						"revoke-during-cleanup", "close-during-post", "nonempty-202", "unlisted", "auto",
+					} {
+						t.Run(in+"/"+out+"/"+scenario, func(t *testing.T) {
+							testResourceMethodsLegacyUpstream(t, driver, in, out, scenario)
+						})
+					}
+				}
+			}
+		})
+	}
+}
+
+func testResourceMethodsLegacyUpstream(t *testing.T, driver, incomingVersion, version, scenario string) {
 	t.Helper()
 	dsn := filepath.Join(t.TempDir(), "resource.sqlite")
 	if driver == "postgres" {
@@ -180,6 +200,9 @@ func testStatefulMethodsLegacyUpstream(t *testing.T, driver, version, scenario s
 			select {
 			case <-allowSubscribe:
 				w.WriteHeader(http.StatusAccepted)
+				if scenario == "nonempty-202" {
+					_, _ = io.WriteString(w, "unexpected")
+				}
 				close(subscribe202)
 			case <-r.Context().Done():
 				t.Error("already dispatched subscribe was canceled")
@@ -210,15 +233,43 @@ func testStatefulMethodsLegacyUpstream(t *testing.T, driver, version, scenario s
 	}
 	u := featureTestUpstream(t, db, owner.ID, transport, up.URL+getPath+"?"+getQuery)
 	policy := core.Policy{Upstreams: map[string]core.Selection{u.ID: {ResourcesAndPrompts: true}}}
+	readEntered, readRelease := make(chan struct{}), make(chan struct{})
+	releaseRead := sync.OnceFunc(func() { close(readRelease) })
+	defer releaseRead()
+	var ordinaryAlias string
 	// Keep unrelated implicit resource/prompt polling out of the wire trace.
 	for n := range 2 {
+		address := up.URL + "/unused"
+		ordinary := n == 0 && incomingVersion != "" && scenario == "revoke"
+		if ordinary {
+			source := mcp.NewServer(implementation, nil)
+			source.AddResource(&mcp.Resource{Name: "ordinary", URI: resourceSubscriptionFixtureURI},
+				func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+					close(readEntered)
+					select {
+					case <-readRelease:
+						return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{
+							{URI: req.Params.URI, Text: "ordinary call completed"},
+						}}, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				})
+			server := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return source },
+				&mcp.StreamableHTTPOptions{Stateless: true, StreamKeepAlive: -1}))
+			t.Cleanup(server.Close)
+			address = server.URL
+		}
 		extra, err := db.SaveUpstream(t.Context(), owner.ID, core.Upstream{
-			Name: fmt.Sprintf("unused %d", n), URL: up.URL + "/unused", Transport: "streamable",
+			Name: fmt.Sprintf("extra %d", n), URL: address, Transport: "streamable",
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		policy.Upstreams[extra.ID] = core.Selection{ResourcesAndPrompts: true}
+		if ordinary {
+			ordinaryAlias = incomingResourceScheme(extra.ID) + resourceSubscriptionFixtureURI
+		}
 	}
 	grant := incomingGrant(t, db, owner.ID, "token", false, policy)
 	handler, shutdown := NewManagedMCPHandler(CoreBackend{DB: db}, "")
@@ -228,10 +279,11 @@ func testStatefulMethodsLegacyUpstream(t *testing.T, driver, version, scenario s
 	h.resourceSubscriptions.interval = 100 * time.Millisecond
 	h.resourceSubscriptions.spacing = time.Millisecond
 	flushEntered, flushReleased := make(chan struct{}), make(chan struct{})
+	incomingGETLost := make(chan struct{})
 	releaseFlush := sync.OnceFunc(func() { close(flushReleased) })
 	defer releaseFlush()
 	bridge := catalogTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if scenario == "unsubscribe" && r.Method == http.MethodPost {
+		if incomingVersion == "" && scenario == "unsubscribe" && r.Method == http.MethodPost {
 			w = &statefulResourceTestWriter{ResponseWriter: w, gateBeforeFlush: func() error {
 				close(flushEntered)
 				select {
@@ -242,36 +294,19 @@ func testStatefulMethodsLegacyUpstream(t *testing.T, driver, version, scenario s
 				}
 			}}
 		}
+		if incomingVersion != "" && r.Method == http.MethodGet {
+			context.AfterFunc(r.Context(), func() { close(incomingGETLost) })
+			if scenario == "unsubscribe" {
+				w = &legacyResourceGateWriter{ResponseWriter: w, t: t, request: r.Context(),
+					entered: flushEntered, release: flushReleased}
+			}
+		}
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(bridge.Close)
 	cleanupStatefulCatalogTestHandler(t, shutdown)
 	endpoint := bridge.URL + "/mcp"
-	session := statefulCatalogTestCapabilities(t, endpoint, grant.Secret, true, false)
-	statefulCatalogTestInitialize(t, endpoint, grant.Secret, session)
-	stream := openStatefulCatalogTestStream(t, endpoint, grant.Secret, session)
 	alias := incomingResourceScheme(u.ID) + resourceSubscriptionFixtureURI
-	subscribe := fmt.Sprintf(`{"jsonrpc":"2.0","id":"attach","method":"resources/subscribe","params":{"uri":%q}}`, alias)
-	type postResult struct {
-		body   string
-		status int
-		err    error
-	}
-	ready := make(chan postResult, 1)
-	go func() {
-		r := statefulCatalogTestRequest(ctx, http.MethodPost, endpoint, grant.Secret, session)
-		r.Header.Set("Accept", "application/json, text/event-stream")
-		r.Header.Set("Content-Type", "application/json")
-		r.Body = io.NopCloser(strings.NewReader(subscribe))
-		res, err := http.DefaultClient.Do(r)
-		if err != nil {
-			ready <- postResult{err: err}
-			return
-		}
-		defer res.Body.Close()
-		body, err := io.ReadAll(res.Body)
-		ready <- postResult{body: string(body), status: res.StatusCode, err: err}
-	}()
 	await := func(ch <-chan struct{}, what string) {
 		t.Helper()
 		select {
@@ -305,6 +340,163 @@ func testStatefulMethodsLegacyUpstream(t *testing.T, driver, version, scenario s
 		}
 	}
 
+	if incomingVersion != "" {
+		resourceStates := make(chan *legacyResourceState, 1)
+		if scenario == "unsubscribe" {
+			id := incomingIdentity{bearer: grant.Secret, account: owner.ID, grant: grant.ID, path: "/mcp", host: strings.TrimPrefix(bridge.URL, "http://")}
+			h.legacy[id.binding()] = &incomingLegacy{handler: mcp.NewSSEHandler(func(r *http.Request) *mcp.Server {
+				observation := r.Context().Value(legacyCatalogKey{}).(*legacyCatalogObservation)
+				resourceStates <- &observation.resources
+				return h.server(r.Context().Value(incomingIdentityKey{}).(incomingIdentity), nil, nil, legacyCompletion, nil, observation)
+			}, nil)}
+		}
+		stream := openLegacyCatalogStream(t, endpoint, grant.Secret)
+		stream.initializeCapabilities(incomingVersion, incomingVersion, true, false)
+		stream.post(initializedCatalogSession)
+		msg := func(id, method, uri string) string {
+			return fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":%q,"params":{"uri":%q}}`, id, method, uri)
+		}
+		if scenario == "revoke" {
+			stream.post(msg("7", "resources/read", ordinaryAlias))
+			await(readEntered, "ordinary upstream read")
+		}
+		stream.post(msg("-0", statefulResourceSubscribe, alias))
+		if scenario != "auto" && scenario != "unlisted" {
+			id := awaitID(subscribeID)
+			switch scenario {
+			case "unsubscribe":
+				send(ctx, reply(fmt.Sprintf("%q", id), "{}"))
+				emit(resourceSubscriptionFixtureURI)
+				stream.rpc("7", "ping")
+				stream.quiet()
+				send(ctx, reply(id, "{}"))
+				releaseSubscribe()
+				await(flushEntered, "incoming subscribe flush")
+				resources := <-resourceStates
+				emit(resourceSubscriptionFixtureURI)
+				waitStatefulCatalog(t, func() bool {
+					resources.mu.Lock()
+					defer resources.mu.Unlock()
+					lease := resources.current
+					return lease != nil && lease.sub != nil && len(lease.sub.push.pending) != 0
+				})
+				releaseFlush()
+			case "revoke-during-post", "close-during-post":
+				if scenario == "revoke-during-post" {
+					revoke()
+				} else {
+					stream.cancel()
+					await(incomingGETLost, "incoming GET cancellation")
+				}
+				keepGET()
+				releaseSubscribe()
+				await(subscribe202, "upstream HTTP 202 after incoming stop")
+				keepGET()
+				send(ctx, reply(id, "{}"))
+			default:
+				send(ctx, reply(id, "{}"))
+				releaseSubscribe()
+			}
+			await(subscribe202, "upstream subscribe HTTP 202")
+		}
+		success := scenario != "revoke-during-post" && scenario != "nonempty-202" && scenario != "unlisted" && scenario != "auto"
+		if scenario != "close-during-post" {
+			frame := stream.data()
+			if string(frame.ID) != "0" || (string(frame.Result) == "{}") != success || (len(frame.Error) == 0) != success {
+				t.Fatalf("incorrect subscribe response on the common GET: %+v", frame)
+			}
+		}
+		switch scenario {
+		case "unsubscribe", "revoke-during-cleanup":
+			if scenario == "unsubscribe" {
+				frame := stream.data()
+				params := exactFeatureObject(frame.Params)
+				if frame.Method != resourceUpdatedMethod || len(frame.ID) != 0 || len(params) != 1 || params.string("uri") != alias {
+					t.Fatalf("wrong addressed notification: %+v", frame)
+				}
+				emit(resourceSubscriptionFixtureURI + "/child")
+				stream.quiet()
+			}
+			stream.post(msg(`"42"`, statefulResourceUnsubscribe, alias))
+			frame := stream.data()
+			if string(frame.ID) != `"42"` || string(frame.Result) != "{}" || frame.Error != nil {
+				t.Fatalf("incorrect unsubscribe response: %+v", frame)
+			}
+			id := awaitID(unsubscribeID)
+			if scenario == "revoke-during-cleanup" {
+				revoke()
+			} else {
+				send(ctx, reply(fmt.Sprintf("%q", id), "{}"))
+			}
+			keepGET()
+			send(ctx, reply(id, "{}"))
+		case "delete":
+			stream.cancel()
+			await(incomingGETLost, "closed incoming GET")
+		case "get-loss":
+			loseGET()
+		case "revoke":
+			revoke()
+			await(getEnded, "revoked outgoing GET")
+			res, _ := incomingHTTP(t, stream.endpoint, grant.Secret, "", "", `{"jsonrpc":"2.0","id":8,"method":"ping"}`, nil)
+			if res.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("new POST admitted after revoke: HTTP %d", res.StatusCode)
+			}
+			releaseRead()
+			frame := stream.data()
+			if string(frame.ID) != "7" || !strings.Contains(string(frame.Result), "ordinary call completed") {
+				t.Fatalf("forwarded ordinary RPC did not complete: %+v", frame)
+			}
+		}
+		waitStatefulResourceLease(t, h)
+		wantCleanup := int32(0)
+		switch scenario {
+		case "unsubscribe", "delete", "revoke-during-cleanup", "close-during-post":
+			wantCleanup = 1
+		}
+		if unsubscribes.Load() != wantCleanup {
+			t.Fatalf("upstream unsubscribe count %d, want %d", unsubscribes.Load(), wantCleanup)
+		}
+		if scenario == "auto" {
+			if gets.Load() != 0 || posts.Load() != 0 || autoPosts.Load() == 0 {
+				t.Fatal("auto unexpectedly opened or used the legacy transport")
+			}
+		} else {
+			await(getEnded, "outgoing GET close")
+			if gets.Load() != 1 || listed.Load() == 0 {
+				t.Fatal("legacy transport skipped or repeated a step of exact URI admission")
+			}
+		}
+		if scenario == "get-loss" || scenario == "nonempty-202" || scenario == "unlisted" || scenario == "auto" {
+			stream.rpc("9", "ping")
+		}
+		return
+	}
+
+	session := statefulCatalogTestCapabilities(t, endpoint, grant.Secret, true, false)
+	statefulCatalogTestInitialize(t, endpoint, grant.Secret, session)
+	stream := openStatefulCatalogTestStream(t, endpoint, grant.Secret, session)
+	subscribe := fmt.Sprintf(`{"jsonrpc":"2.0","id":"attach","method":"resources/subscribe","params":{"uri":%q}}`, alias)
+	type postResult struct {
+		body   string
+		status int
+		err    error
+	}
+	ready := make(chan postResult, 1)
+	go func() {
+		r := statefulCatalogTestRequest(ctx, http.MethodPost, endpoint, grant.Secret, session)
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		r.Header.Set("Content-Type", "application/json")
+		r.Body = io.NopCloser(strings.NewReader(subscribe))
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			ready <- postResult{err: err}
+			return
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		ready <- postResult{body: string(body), status: res.StatusCode, err: err}
+	}()
 	if scenario != "auto" && scenario != "unlisted" {
 		id := awaitID(subscribeID)
 		switch scenario {

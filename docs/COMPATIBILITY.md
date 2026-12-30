@@ -100,7 +100,9 @@ Streamable HTTP 2026-07-28 объявляет `resources.listChanged`. Клие�
 
 Входящие HTTP+SSE 2024-11-05 и 2025-11-25 поддерживают подписку на один URI из полного списка через исходящий Streamable HTTP 2026-07-28 без OAuth. На общем входящем GET обновления идут после ответа своего `resources/subscribe`. При отзыве уже переданные обычные вызовы могут завершиться. Закрытие GET освобождает подписку, следующий GET требует новой подписки и не воспроизводит события. [T005d3h6b2](tasks/T005d3h6b2.md).
 
-Для того же входящего HTTP+SSE проверен исходящий stateful Streamable HTTP 2025-11-25 без OAuth. Отдельный исходящий GET несёт обновления. Выделенная сессия требует JSON-ответов на POST `initialize`, `resources/subscribe` и `resources/unsubscribe`. Остальные исходящие сочетания для входящего HTTP+SSE, URI только из шаблонов, исходящий OAuth и исходящие SSE-ответы этих RPC на POST stateful Streamable HTTP остаются открытыми. [T005d3h6c](tasks/T005d3h6c.md), [Q012](QUESTIONS.md).
+Для того же входящего HTTP+SSE проверен исходящий stateful Streamable HTTP 2025-11-25 без OAuth. Отдельный исходящий GET несёт обновления. Выделенная сессия требует JSON-ответов на POST `initialize`, `resources/subscribe` и `resources/unsubscribe`. [T005d3h6c](tasks/T005d3h6c.md).
+
+Для каждой входящей ревизии HTTP+SSE проверены обе исходящие ревизии HTTP+SSE 2024-11-05 и 2025-11-25 при явно настроенном транспорте `sse` без OAuth. Общий исходящий GET несёт ответы RPC и обновления одного URI из полного списка. Входящий GET сохраняет ответы уже переданных обычных вызовов при отзыве. URI только из шаблонов, исходящий OAuth, исходящие SSE-ответы RPC на POST stateful Streamable HTTP и replay остаются открытыми. [T005d3h6d](tasks/T005d3h6d.md), [Q012](QUESTIONS.md).
 
 ## Предыдущие проверки
 

@@ -25,7 +25,7 @@ func TestIncomingLegacyResourceMethodsWire(t *testing.T) {
 				t.Run(version, func(t *testing.T) {
 					for _, scenario := range []string{
 						"wire", "revoke", "unsubscribe-before-flush", "write-failure", "short-write", "flush-failure",
-						"get-close", "upstream-loss", "shutdown", "unlisted", "explicit-sse",
+						"get-close", "upstream-loss", "shutdown", "unlisted",
 					} {
 						t.Run(scenario, func(t *testing.T) {
 							testIncomingLegacyResourceMethods(t, driver, version, scenario)
@@ -165,11 +165,7 @@ func testIncomingLegacyResourceMethods(t *testing.T, driver, version, scenario s
 		modern.ServeHTTP(w, r)
 	}))
 	t.Cleanup(up.Close)
-	transport := "streamable"
-	if scenario == "explicit-sse" {
-		transport = "sse"
-	}
-	u := featureTestUpstream(t, db, owner.ID, transport, up.URL)
+	u := featureTestUpstream(t, db, owner.ID, "streamable", up.URL)
 	policy := core.Policy{Upstreams: map[string]core.Selection{u.ID: {ResourcesAndPrompts: true}}}
 	// No implicit resources-list watcher should compete for the same URI
 	// or open an unrelated transport when checking rejection scenarios.
@@ -232,10 +228,8 @@ func testIncomingLegacyResourceMethods(t *testing.T, driver, version, scenario s
 		}
 	}
 	switch scenario {
-	case "unlisted", "explicit-sse":
-		if scenario == "unlisted" {
-			alias += "/child"
-		}
+	case "unlisted":
+		alias += "/child"
 		stream.post(msg("0", statefulResourceSubscribe, alias))
 		checkReply("0", false)
 		waitStatefulResourceLease(t, h)
