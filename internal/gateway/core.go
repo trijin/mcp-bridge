@@ -60,9 +60,10 @@ func upstream(v core.Upstream) Upstream {
 		}
 	case "oauth":
 		u.authOAuth = true
-		secret, ok := activeUpstreamOAuth(v)
-		u.AuthError = !ok
-		if ok {
+		secret, ok := readUpstreamOAuth(v)
+		u.authOAuthStatic = ok && secret.staticSubscriptionClient()
+		u.AuthError = !ok || !secret.activeAccessToken()
+		if !u.AuthError {
 			u.Headers = map[string]string{"Authorization": "Bearer " + secret.AccessToken}
 			u.AuthExpiresAt = secret.ExpiresAt
 		}

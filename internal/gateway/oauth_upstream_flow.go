@@ -134,7 +134,16 @@ func readUpstreamOAuth(v core.Upstream) (upstreamOAuthSecret, bool) {
 
 func activeUpstreamOAuth(v core.Upstream) (upstreamOAuthSecret, bool) {
 	s, ok := readUpstreamOAuth(v)
-	return s, ok && oauthValidBearer(s.AccessToken) && (s.ExpiresAt.IsZero() || time.Now().Before(s.ExpiresAt))
+	return s, ok && s.activeAccessToken()
+}
+
+func (s upstreamOAuthSecret) activeAccessToken() bool {
+	return oauthValidBearer(s.AccessToken) && (s.ExpiresAt.IsZero() || time.Now().Before(s.ExpiresAt))
+}
+
+func (s upstreamOAuthSecret) staticSubscriptionClient() bool {
+	return !s.Dynamic && !s.CIMD && s.Registration == "" && s.ClientSecretExpiresAt == 0 &&
+		oauthValidBearer(s.AccessToken)
 }
 
 func UpstreamOAuthReady(v core.Upstream) bool {

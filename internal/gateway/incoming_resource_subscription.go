@@ -187,7 +187,14 @@ func (h *incomingHandler) openResourceSubscription(ctx, admission context.Contex
 		return nil
 	}
 	u, uri, err := incomingFeatureUpstream(access, alias, false)
-	if err != nil || u.authOAuth || u.AuthError {
+	if err != nil {
+		return nil
+	}
+	if u.authOAuth {
+		if !u.authOAuthStatic || u.Transport != "streamable" || options.statefulInbound || options.legacyInbound {
+			return nil
+		}
+	} else if u.AuthError {
 		return nil
 	}
 	policy, err := h.backend.NetworkPolicy(read)
@@ -199,18 +206,57 @@ func (h *incomingHandler) openResourceSubscription(ctx, admission context.Contex
 		h: h, source: h.newPromptSnapshotSource(), id: id, upstream: u, policy: policy,
 		alias: alias, uri: uri, ctx: lifetime, cancel: cancel, options: options,
 	}
-	sub.key = sub.source.generation(id.account, u, policy, pollResources)
 	finish, ok := h.resourceSubscriptions.start(sub.target())
 	if !ok {
 		sub.close()
 		return nil
 	}
 	sub.endAdmission = sync.OnceFunc(finish)
+	if u.authOAuth && sub.prepareOAuth(admission) != nil {
+		sub.close()
+		return nil
+	}
+	sub.key = sub.source.generation(id.account, sub.upstream, policy, pollResources)
 	if err := sub.attach(admission); err != nil {
 		sub.close()
 		return nil
 	}
 	return sub
+}
+
+func (s *resourceSubscription) prepareOAuth(admission context.Context) error {
+	before := s.upstream
+	check := func(ctx context.Context) (Upstream, error) {
+		if admission.Err() != nil || s.ctx.Err() != nil {
+			return Upstream{}, errIncomingDenied
+		}
+		_, actual, policy, err := s.source.resolve(ctx, s.id, before.ID, pollResources)
+		if err != nil || !actual.authOAuthStatic || actual.AuthRevision != before.AuthRevision ||
+			actual.URL != before.URL || actual.Transport != before.Transport ||
+			!sameResourceNetworkPolicy(policy, s.policy) || admission.Err() != nil || s.ctx.Err() != nil {
+			return Upstream{}, errIncomingDenied
+		}
+		return actual, nil
+	}
+	scope := oauthRefreshScope(func(ctx context.Context) error {
+		read, cancel := context.WithTimeout(ctx, catalogReadTimeout)
+		defer cancel()
+		_, err := check(read)
+		return err
+	})
+	prepared, err := s.h.prepareUpstream(context.WithValue(admission, oauthRefreshScopeKey{}, scope), s.id, before)
+	if err != nil || prepared.AuthError || !prepared.authOAuthStatic {
+		return errIncomingDenied
+	}
+	read, cancel := context.WithTimeout(admission, catalogReadTimeout)
+	defer cancel()
+	actual, err := check(read)
+	if err != nil || s.source.generation(s.id.account, actual, s.policy, pollResources) !=
+		s.source.generation(s.id.account, prepared, s.policy, pollResources) {
+		return errIncomingDenied
+	}
+	s.upstream = prepared
+	return nil
 }
 
 func (s *resourceSubscription) target() resourceSubscriptionTarget {
@@ -239,11 +285,17 @@ func (s *resourceSubscription) guardAccess(ctx context.Context, u Upstream) erro
 	if !u.AuthExpiresAt.IsZero() && !time.Now().Before(u.AuthExpiresAt) {
 		return errIncomingDenied
 	}
-	actual, _, policy, err := s.source.resolve(ctx, s.id, s.upstream.ID, pollResources)
-	if err != nil || actual != s.key || s.source.generation(s.id.account, u, policy, pollResources) != s.key {
+	actual, latest, policy, err := s.source.resolve(ctx, s.id, s.upstream.ID, pollResources)
+	if err != nil || actual != s.key || latest.authOAuthStatic != u.authOAuthStatic ||
+		s.source.generation(s.id.account, u, policy, pollResources) != s.key {
 		return errIncomingDenied
 	}
 	return ctx.Err()
+}
+
+func sameResourceNetworkPolicy(a, b NetworkPolicy) bool {
+	return a.Revision == b.Revision && a.AllowPrivate == b.AllowPrivate &&
+		slices.Equal(promptPolicyRules(a), promptPolicyRules(b))
 }
 
 func (s *resourceSubscription) verify(ctx context.Context) error {
@@ -269,21 +321,24 @@ func (s *resourceSubscription) resourceHTTPClientWithScope(separateRequests bool
 		defer cancel()
 		return scope(read, s.upstream)
 	}
-	expected := promptPolicyRules(s.policy)
 	client := HTTPClient(func(ctx context.Context) (NetworkPolicy, error) {
 		if err := verify(ctx); err != nil {
 			return NetworkPolicy{}, err
 		}
 		policy, err := s.h.backend.NetworkPolicy(ctx)
-		if err != nil || policy.Revision != s.policy.Revision || policy.AllowPrivate != s.policy.AllowPrivate ||
-			!slices.Equal(promptPolicyRules(policy), expected) {
+		if err != nil || !sameResourceNetworkPolicy(policy, s.policy) {
 			return NetworkPolicy{}, ErrNetworkPolicyDenied
 		}
 		return policy, nil
 	})
 	base := client.Transport
+	if s.upstream.authOAuth {
+		if parent, ok := s.h.client.Transport.(*http.Transport); ok {
+			base.(*http.Transport).TLSClientConfig = parent.TLSClientConfig.Clone()
+		}
+	}
 	// The legacy adapter already admits its own requests after TCP/TLS.
-	checkDispatch := (s.options.statefulInbound || s.options.legacyInbound) && s.upstream.Transport != "sse"
+	checkDispatch := s.upstream.authOAuth || (s.options.statefulInbound || s.options.legacyInbound) && s.upstream.Transport != "sse"
 	client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
 		if err := verify(r.Context()); err != nil {
 			return nil, err
@@ -345,13 +400,22 @@ func (s *resourceSubscription) listed(ctx context.Context, client *http.Client) 
 		return s.legacy.listed(read)
 	}
 	responses := &responseReader{method: resourceFeatureList.method, remaining: promptPollByteLimit, noRedirect: true}
+	var items map[string]featureFields
+	var err error
 	if s.stateful != nil {
 		responses.protocolVersion = statefulResourcePushVersion
-	} else if s.options.statefulInbound || s.options.legacyInbound {
+	} else if s.upstream.authOAuth || s.options.statefulInbound || s.options.legacyInbound {
 		responses.protocolVersion = incomingStatelessVersion
 	}
-	items, err := s.h.collectFeatureListWith(read, read, s.id, s.upstream, responses,
-		resourceFeatureList, promptPollPageLimit, incomingFeatureLimit, client, s.guard)
+	if s.upstream.authOAuth {
+		// The open listen and every membership check use the same credentials.
+		responses.statelessOnly = true
+		items, err = collectPreparedFeatureList(read, s.upstream, responses, resourceFeatureList, promptPollPageLimit,
+			incomingFeatureLimit, client, func() error { return s.guard(read, s.upstream) })
+	} else {
+		items, err = s.h.collectFeatureListWith(read, read, s.id, s.upstream, responses,
+			resourceFeatureList, promptPollPageLimit, incomingFeatureLimit, client, s.guard)
+	}
 	if err != nil || items[s.alias] == nil {
 		return errIncomingDenied
 	}
@@ -382,6 +446,9 @@ func (s *resourceSubscription) attach(admission context.Context) error {
 		&mcp.ClientSessionOptions{ProtocolVersion: incomingStatelessVersion}, false, nil, push)
 	stopDiscover()
 	if err != nil {
+		if s.upstream.authOAuth {
+			return err
+		}
 		return s.attachStateful(admission, client)
 	}
 	s.session = cs

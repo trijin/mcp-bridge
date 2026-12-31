@@ -23,6 +23,7 @@ type Upstream struct {
 	AuthError           bool
 	AuthExpiresAt       time.Time
 	authOAuth           bool
+	authOAuthStatic     bool
 	ID, URL, Transport  string
 	Headers             map[string]string
 	AllTools            bool
@@ -120,6 +121,8 @@ func openSessionWithTransport(ctx context.Context, client *http.Client, u Upstre
 		return nil, err
 	}
 	var lastPOST atomic.Int32
+	var discovered atomic.Bool
+	pinnedStateless := u.authOAuth && push != nil || responses != nil && responses.statelessOnly
 	c.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
 		if (!u.AuthExpiresAt.IsZero() && !time.Now().Before(u.AuthExpiresAt)) ||
 			r.URL.User != nil || r.URL.Scheme != origin.Scheme || originHost(r.URL) != originHost(origin) || originPort(r.URL) != originPort(origin) {
@@ -127,6 +130,14 @@ func openSessionWithTransport(ctx context.Context, client *http.Client, u Upstre
 		}
 		r = r.Clone(r.Context())
 		method := r.Header.Get("Mcp-Method")
+		if pinnedStateless {
+			// The SDK can retry discover or fall back to initialize. Limit
+			// each pinned OAuth session to one discovery and its own RPC.
+			allowed := push != nil && method == catalogListenMethod || responses != nil && method == responses.method
+			if r.Method != http.MethodPost || !allowed && (method != "server/discover" || !discovered.CompareAndSwap(false, true)) {
+				return nil, errUpstream
+			}
+		}
 		// A decorated SDK connection does not receive its private sessionUpdated
 		// hook. The response reader reads the negotiated legacy version in
 		// initialize and uses it on later HTTP messages. It has no standalone GET.
@@ -154,7 +165,8 @@ func openSessionWithTransport(ctx context.Context, client *http.Client, u Upstre
 			lastPOST.Store(int32(status))
 		}
 		if err == nil {
-			if push != nil && res.Header.Get("Mcp-Session-Id") != "" {
+			if push != nil && res.Header.Get("Mcp-Session-Id") != "" ||
+				pinnedStateless && len(res.Header.Values("Mcp-Session-Id")) != 0 {
 				res.Body.Close()
 				return nil, errUpstream
 			}
@@ -229,6 +241,7 @@ func Probe(ctx context.Context, c *http.Client, u Upstream) error {
 // typed decoding to keep exact numeric values and extension fields.
 type responseReader struct {
 	protocolVersion   string
+	statelessOnly     bool
 	method            string
 	additionalMethod  string
 	mu                sync.Mutex

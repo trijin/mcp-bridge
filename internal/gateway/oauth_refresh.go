@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mcp-bridge/internal/core"
@@ -27,12 +29,22 @@ type oauthRefreshTarget struct {
 // the shared refresh finishes. Ordinary callers only use their own deadline.
 type oauthRefreshObserverKey struct{}
 
+type oauthRefreshScopeKey struct{}
+type oauthRefreshScope func(context.Context) error
+
+type oauthRefreshFlight struct {
+	done        chan struct{}
+	scopeDenied bool
+}
+
+var errOAuthRefreshScope = errors.New("subscription OAuth refresh dispatch denied")
+
 // The table contains only in-flight refreshes within this process. No lock is
 // held during directory/HTTP/database work, and canceled callers stop waiting.
 var oauthRefreshFlights = struct {
 	sync.Mutex
-	active map[oauthRefreshTarget]chan struct{}
-}{active: make(map[oauthRefreshTarget]chan struct{})}
+	active map[oauthRefreshTarget]*oauthRefreshFlight
+}{active: make(map[oauthRefreshTarget]*oauthRefreshFlight)}
 
 func (h *incomingHandler) prepareUpstream(ctx context.Context, id incomingIdentity, u Upstream) (Upstream, error) {
 	if !u.authOAuth {
@@ -57,6 +69,7 @@ func (b CoreBackend) prepareOAuthUpstream(ctx context.Context, owner string, bef
 		return Upstream{}, err
 	}
 	selected := upstream(current)
+	before.authOAuthStatic = selected.authOAuthStatic
 	before.Headers, before.AuthError, before.AuthExpiresAt = selected.Headers, selected.AuthError, selected.AuthExpiresAt
 	return before, nil
 }
@@ -113,35 +126,40 @@ func (b CoreBackend) waitForOAuthRefresh(ctx context.Context, owner string, expe
 	}
 	key := oauthRefreshTarget{db: b.DB, owner: owner, id: expected.ID}
 	oauthRefreshFlights.Lock()
-	done := oauthRefreshFlights.active[key]
-	start := done == nil
+	flight := oauthRefreshFlights.active[key]
+	start := flight == nil
 	if start {
-		done = make(chan struct{})
-		oauthRefreshFlights.active[key] = done
+		flight = &oauthRefreshFlight{done: make(chan struct{})}
+		oauthRefreshFlights.active[key] = flight
 	}
 	oauthRefreshFlights.Unlock()
 	if observe, ok := ctx.Value(oauthRefreshObserverKey{}).(func(<-chan struct{})); ok {
-		observe(done)
+		observe(flight.done)
 	}
 	if start {
+		// An independent waiter cannot widen the initiator's authority.
+		scope, _ := ctx.Value(oauthRefreshScopeKey{}).(oauthRefreshScope)
 		go func() {
 			defer func() {
 				oauthRefreshFlights.Lock()
 				delete(oauthRefreshFlights.active, key)
-				close(done)
+				close(flight.done)
 				oauthRefreshFlights.Unlock()
 			}()
-			b.refreshOAuthToken(owner, expected)
+			flight.scopeDenied = b.refreshOAuthToken(owner, expected, scope)
 		}()
 	}
 	select {
-	case <-done:
+	case <-flight.done:
+		if ctx.Err() == nil && flight.scopeDenied {
+			return errOAuthRefreshScope
+		}
 	case <-ctx.Done():
 	}
 	return ctx.Err()
 }
 
-func (b CoreBackend) refreshOAuthToken(owner string, expected core.Upstream) {
+func (b CoreBackend) refreshOAuthToken(owner string, expected core.Upstream, scope oauthRefreshScope) (scopeDenied bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), oauthRefreshTimeout)
 	defer cancel()
 	current, err := b.currentOAuthUpstream(ctx, owner, expected)
@@ -156,6 +174,22 @@ func (b CoreBackend) refreshOAuthToken(owner string, expected core.Upstream) {
 	client := oauthDiscoveryHTTPClient(b.NetworkPolicy)
 	if b.httpClient != nil {
 		client = b.httpClient()
+	}
+	if scope != nil {
+		if !secret.staticSubscriptionClient() {
+			return true
+		}
+		dispatch := &oauthRefreshDispatch{scope: scope}
+		client = dispatch.client(client, func(ctx context.Context) error {
+			actual, err := b.currentOAuthUpstream(ctx, owner, expected)
+			if err != nil || actual.Secret != expected.Secret {
+				return core.ErrConflict
+			}
+			return nil
+		})
+		defer func() {
+			scopeDenied = dispatch.denied.Load() && !dispatch.tokenAdmitted.Load()
+		}()
 	}
 	endpoint := secret.TokenEndpoint
 	if endpoint == "" {
@@ -214,4 +248,42 @@ func (b CoreBackend) refreshOAuthToken(owner string, expected core.Upstream) {
 		!errors.Is(err, core.ErrDenied) && !errors.Is(err, core.ErrNotFound) {
 		_ = b.DB.CompareAndSetUpstreamSecretFor(save, owner, current, string(body))
 	}
+	return
+}
+
+type oauthRefreshDispatch struct {
+	scope                 oauthRefreshScope
+	denied, tokenAdmitted atomic.Bool
+}
+
+func (d *oauthRefreshDispatch) client(original *http.Client, current oauthRefreshScope) *http.Client {
+	client := *original
+	base := client.Transport
+	client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		if d.denied.Load() {
+			return nil, errOAuthRefreshScope
+		}
+		ctx, cancel := context.WithCancel(r.Context())
+		ctx = resourceDispatchContext(ctx, cancel, func(read context.Context) error {
+			if err := current(read); err != nil {
+				return err
+			}
+			if err := d.scope(read); err != nil {
+				d.denied.Store(true)
+				return err
+			}
+			if r.Method == http.MethodPost {
+				d.tokenAdmitted.Store(true)
+			}
+			return read.Err()
+		})
+		res, err := base.RoundTrip(r.Clone(ctx))
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		res.Body = resourceResponseBody{ReadCloser: res.Body, stop: cancel}
+		return res, nil
+	})
+	return &client
 }

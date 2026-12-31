@@ -365,7 +365,7 @@ func (w *catalogWatch) confirmACK(ctx context.Context, lists bool, recheck time.
 					w.initial = current
 				}
 			}
-			if !resource.push.ended() {
+			if !resource.push.ended() && (!resource.upstream.authOAuth || resource.confirm(ctx) == nil) {
 				resource.endAdmission()
 				return resource, nil
 			}

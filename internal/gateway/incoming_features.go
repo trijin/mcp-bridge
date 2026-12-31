@@ -507,19 +507,27 @@ func (h *incomingHandler) collectFeatureListWith(ctx, upstreamCtx context.Contex
 			return nil, err
 		}
 	}
-	cs, err := connectFeatureSession(upstreamCtx, client, u, responses)
+	return collectPreparedFeatureList(upstreamCtx, u, responses, spec, maxPages, maxItems, client, func() error {
+		return check(ctx, u, false)
+	})
+}
+
+func collectPreparedFeatureList(ctx context.Context, u Upstream, responses *responseReader, spec featureListSpec,
+	maxPages, maxItems int, client *http.Client, check func() error,
+) (map[string]featureFields, error) {
+	cs, err := connectFeatureSession(ctx, client, u, responses)
 	if err != nil {
 		return nil, errIncomingFeature
 	}
 	defer cs.Close()
 	if !featureSupported(cs, responses.method) {
-		return nil, check(ctx, u, false)
+		return nil, check()
 	}
 	return collectFeaturePages(u, spec, maxPages, maxItems, func(cursor *string) (json.RawMessage, error) {
-		if err := check(ctx, u, false); err != nil {
+		if err := check(); err != nil {
 			return nil, err
 		}
-		if err := spec.call(upstreamCtx, cs, responses.requestCursor(responses.method, cursor)); err != nil {
+		if err := spec.call(ctx, cs, responses.requestCursor(responses.method, cursor)); err != nil {
 			if responses.exceededBudget() {
 				return nil, errFeatureListLimit
 			}
